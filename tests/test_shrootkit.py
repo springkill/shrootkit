@@ -1671,75 +1671,6 @@ packages ninja meson pkgconf
         self.assertNotEqual(0, rejected.returncode)
         self.assertIn('Complete Plasma Wayland setup', rejected.stderr)
 
-    def test_wayland_desktops_open_one_host_window_per_requested_output(self):
-        capture = self.directory / 'magicdesk-audio-session'
-        capture.write_text('#!' + sys.executable + '\nimport json, os, sys\n'
-                           'print(json.dumps({"argv": sys.argv[1:], "env": dict(os.environ)}))\n')
-        capture.chmod(0o755)
-        tools = self.directory / 'tools'
-        tools.mkdir()
-        for name, body in (('kwriteconfig6', 'exit 0'), ('weston', 'echo weston 14.0.2'),
-                           ('kwin_wayland', 'printf "%s\\n" "$@"')):
-            (tools / name).write_text('#!/bin/sh\n' + body + '\n')
-            (tools / name).chmod(0o755)
-        runtime = self.directory / 'runtime'
-        runtime.mkdir()
-        launcher = self.run_script('--print-desktop-session').stdout
-        launcher = launcher.replace('/etc/profile.d/', str(self.directory / 'profiles') + '/')
-        launcher = launcher.replace('/etc/magicdesk/plasma-kwin.sh', str(self.directory / 'no-kwin-selection'))
-        launcher = launcher.replace('/tmp/.X11-unix', str(self.directory / 'x11'))
-        base = dict(self.environment, HOME=str(self.directory / 'home'), XDG_RUNTIME_DIR=str(runtime),
-                    DBUS_SESSION_BUS_ADDRESS='unix:path=/existing-bus',
-                    PATH=str(tools) + ':' + self.environment['PATH'])
-        base.pop('MAGICDESK_MESA_PREFIX', None)
-
-        def launch(mode, outputs):
-            environment = dict(base)
-            if outputs is not None:
-                environment['MAGICDESK_DESKTOP_OUTPUTS'] = outputs
-            return subprocess.run(['sh', '-c', launcher, 'desktop', mode],
-                                  env=environment, capture_output=True, text=True, timeout=5)
-
-        for outputs in (None, '1'):
-            with self.subTest(outputs=outputs):
-                plasma = launch('plasma-wayland', outputs)
-                self.assertEqual(0, plasma.returncode, plasma.stderr)
-                env = json.loads(plasma.stdout)['env']
-                self.assertEqual(base['PATH'], env['PATH'])
-                self.assertNotIn('MAGICDESK_DESKTOP_OUTPUTS', env)
-                weston = launch('weston', outputs)
-                self.assertEqual(0, weston.returncode, weston.stderr)
-                self.assertFalse(any(a.startswith('--output-count') for a in json.loads(weston.stdout)['argv']))
-
-        plasma = launch('plasma-wayland', '2')
-        self.assertEqual(0, plasma.returncode, plasma.stderr)
-        env = json.loads(plasma.stdout)['env']
-        self.assertNotIn('MAGICDESK_DESKTOP_OUTPUTS', env)
-        self.assertEqual(str(tools / 'kwin_wayland'), env['MAGICDESK_KWIN'])
-        shim = Path(env['PATH'].split(':')[0]) / 'kwin_wayland'
-        self.assertTrue(str(shim).startswith(str(runtime) + '/'))
-        # kwin_wayland_wrapper resolves kwin_wayland on PATH and appends its own arguments.
-        wrapped = subprocess.run([str(shim), '--wayland-fd', '7', '--xwayland'], env=env,
-                                 capture_output=True, text=True, timeout=5)
-        self.assertEqual(['--wayland-fd', '7', '--xwayland', '--output-count', '2'], wrapped.stdout.split())
-        self.assertEqual(0, launch('plasma-wayland', '2').returncode)
-        self.assertEqual(1, len(list(runtime.iterdir())))
-
-        weston = launch('weston', '3')
-        self.assertEqual(0, weston.returncode, weston.stderr)
-        self.assertIn('--output-count=3', json.loads(weston.stdout)['argv'])
-        x11 = launch('plasma-x11', '2')
-        self.assertEqual(0, x11.returncode, x11.stderr)
-        self.assertNotIn('MAGICDESK_DESKTOP_OUTPUTS', json.loads(x11.stdout)['env'])
-        gnome = launch('gnome', '2')
-        self.assertNotEqual(0, gnome.returncode)
-        self.assertIn('GNOME cannot open several host windows', gnome.stderr)
-        for invalid in ('0', '5', 'two'):
-            with self.subTest(invalid=invalid):
-                rejected = launch('plasma-wayland', invalid)
-                self.assertNotEqual(0, rejected.returncode)
-                self.assertIn('MAGICDESK_DESKTOP_OUTPUTS must be 1 to 4', rejected.stderr)
-
     def test_software_profile_uses_verified_lavapipe_on_steamos_only(self):
         payload = self.run_script('--print-graphics-setup', TEST_UID='10001').stdout
         root = self.directory / 'graphics-root'
@@ -2124,6 +2055,40 @@ packages ninja meson pkgconf
                 self.assertIn('m_automaticPointerLock = false;', additions)
                 self.assertIn('KWayland::Client::TouchPoint', additions)
                 self.assertEqual([], self.calls())
+
+    def test_kwin_6_6_follows_the_hosts_desktop_outputs(self):
+        for version in ('6.6.6', '6.6.7'):
+            with self.subTest(version=version):
+                result = self.run_script('--print-kwin-patch', version, TEST_UID='10001')
+                self.assertEqual(0, result.returncode, result.stderr)
+                additions = '\n'.join(line[1:] for line in result.stdout.splitlines()
+                                      if line.startswith('+') and not line.startswith('+++'))
+                # The protocol matches MagicDesk's magicdesk-desktop-outputs-v1.xml.
+                self.assertIn('"magicdesk_desktop_outputs_v1", 1, 2, s_desktopOutputsRequests, 3, s_desktopOutputsEvents', additions)
+                self.assertIn('{"assign", "ou", s_desktopOutputsTypes + 4}', additions)
+                self.assertIn('{"output", "uiiu", s_desktopOutputsTypes}', additions)
+                # Outputs follow each announced batch outside event dispatch.
+                done = additions.split('void WaylandDisplay::desktop_outputs_done(', 1)[1]
+                self.assertIn('Qt::QueuedConnection', done.split('void WaylandDisplay::registry_global(', 1)[0])
+                update = additions.split('void WaylandBackend::updateDesktopOutputs()', 1)[1].split('WaylandOutput *WaylandBackend::createOutput', 1)[0]
+                self.assertIn('Q_EMIT outputAdded(output);', update)
+                self.assertIn('Q_EMIT outputRemoved(output);', update)
+                self.assertIn('Q_EMIT outputsQueried();', update)
+                # Each host toplevel is tied to its output before its first commit.
+                create = result.stdout.split('+WaylandOutput *WaylandBackend::createOutput(', 1)[1]
+                self.assertLess(create.index('assignDesktopOutput'), create.index('waylandOutput->init('))
+                # Workspace keeps the host's arrangement over generated or stored ones.
+                self.assertIn('cfg.changeSet(output)->pos = position.toPoint();', additions)
+                self.assertEqual([], self.calls())
+        for version in ('6.2.5', '6.3.6', '6.8.4'):
+            result = self.run_script('--print-kwin-patch', version, TEST_UID='10001')
+            self.assertNotIn('magicdesk_desktop_outputs_v1', result.stdout)
+
+    def test_desktop_session_leaves_output_count_to_the_compositor(self):
+        result = self.run_script('--print-desktop-session', TEST_UID='10001')
+        self.assertEqual(0, result.returncode, result.stderr)
+        self.assertNotIn('MAGICDESK_DESKTOP_OUTPUTS', result.stdout)
+        self.assertNotIn('--output-count', result.stdout)
 
     def test_kwin_patch_versions_use_enter_coordinates_without_waiting_for_motion(self):
         for version in ('6.2.5', '6.3.6', '6.6.6', '6.6.7', '6.8.4'):

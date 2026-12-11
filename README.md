@@ -65,11 +65,13 @@ Use `--resume` in the host console to update the helper in an existing installat
 
 ## Desktops on several displays
 
-A front end that shows one desktop across several displays starts the
-`magicdesk-desktop-session` helper with `MAGICDESK_DESKTOP_OUTPUTS` set to 1-4.
-Plasma (Wayland) and Weston then open one nested output window per display;
-the helper removes the variable before starting the desktop. GNOME opens a
-single window and rejects more than one output; X11 sessions ignore it.
+On Ubuntu 26.04 with GPU acceleration, the private Plasma Wayland compositor
+(KWin 6.6) implements MagicDesk's `magicdesk_desktop_outputs_v1` protocol. The
+host announces the outputs of the nested desktop while it runs: KWin opens one
+host window per output, adds or removes outputs as the host's displays connect
+or disconnect, and places them where the host arranges them. Other compositors
+and KWin builds open one window. Run **Continue setup** (`--resume`) to rebuild
+the compositor of an existing installation.
 
 ## Installer front ends
 
