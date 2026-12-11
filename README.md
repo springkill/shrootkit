@@ -63,6 +63,14 @@ Run `exec shrootkit-init` **inside Linux** as guest root, not Android root.
 Shut down from inside the guest with its init system's shutdown command.
 Use `--resume` in the host console to update the helper in an existing installation.
 
+## Desktops on several displays
+
+A front end that shows one desktop across several displays starts the
+`magicdesk-desktop-session` helper with `MAGICDESK_DESKTOP_OUTPUTS` set to 1-4.
+Plasma (Wayland) and Weston then open one nested output window per display;
+the helper removes the variable before starting the desktop. GNOME opens a
+single window and rejects more than one output; X11 sessions ignore it.
+
 ## Installer front ends
 
 ShrootKit releases use `major.minor.patch`, independently of Shroot,

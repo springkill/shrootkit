@@ -6140,6 +6140,15 @@ fi
 if [ "$(id -u)" = 0 ]; then
     export XDG_CONFIG_DIRS="/etc/magicdesk/root-session:${XDG_CONFIG_DIRS:-/etc/xdg}"
 fi
+# A front end that shows one Wayland desktop across several displays asks the
+# nested compositor for one host window per display. X11 desktops span
+# displays through the X server's monitors and ignore the request.
+outputs=${MAGICDESK_DESKTOP_OUTPUTS:-1}
+case "$outputs" in
+    [1-4]) ;;
+    *) echo 'MAGICDESK_DESKTOP_OUTPUTS must be 1 to 4.' >&2; exit 2 ;;
+esac
+unset MAGICDESK_DESKTOP_OUTPUTS
 case "$desktop" in
     xfce)
         unset WAYLAND_DISPLAY WAYLAND_SOCKET
@@ -6162,8 +6171,10 @@ case "$desktop" in
         renderer=pixman
         [ -z "${MAGICDESK_MESA_PREFIX:-}" ] || renderer=gl
         mkdir -p -m 1777 /tmp/.X11-unix
+        [ "$outputs" = 1 ] || set -- --output-count="$outputs" "$@"
         set -- weston --backend=wayland --renderer="$renderer" --shell=desktop-shell.so --xwayland "$@" ;;
     gnome)
+        [ "$outputs" = 1 ] || { echo 'GNOME cannot open several host windows; use Plasma or Weston.' >&2; exit 2; }
         export XDG_SESSION_TYPE=wayland XDG_CURRENT_DESKTOP=GNOME
         set -- gnome-shell --devkit "$@" ;;
     plasma-x11|plasma-wayland)
@@ -6200,6 +6211,20 @@ case "$desktop" in
             else
                 # The stock nested compositor has no DRM output in this session.
                 export KWIN_COMPOSE=Q QT_QUICK_BACKEND=software
+            fi
+            if [ "$outputs" != 1 ]; then
+                # Plasma starts kwin_wayland through kwin_wayland_wrapper with fixed
+                # arguments, and KWin has no environment equivalent of --output-count.
+                # The wrapper finds kwin_wayland on PATH, so a session-private shim adds it.
+                kwin=$(command -v kwin_wayland) || { echo 'kwin_wayland is unavailable.' >&2; exit 1; }
+                case "$kwin" in /*) ;; *) echo 'kwin_wayland is not an executable file.' >&2; exit 1 ;; esac
+                # Its content depends only on the count, so concurrent sessions share it.
+                shim="${XDG_RUNTIME_DIR:-/tmp}/magicdesk-kwin-$(id -u)-$outputs"
+                mkdir -p -m 700 "$shim"
+                printf '#!/bin/sh\nexec "$MAGICDESK_KWIN" "$@" --output-count %s\n' "$outputs" > "$shim/kwin_wayland.$$"
+                chmod 755 "$shim/kwin_wayland.$$"
+                mv -f "$shim/kwin_wayland.$$" "$shim/kwin_wayland"
+                export MAGICDESK_KWIN="$kwin" PATH="$shim:$PATH"
             fi
             set -- startplasma-wayland "$@"
         fi ;;
