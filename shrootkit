@@ -2253,6 +2253,301 @@ kwin_patch_6_6() {
 PATCH
 }
 
+kwin_outputs_patch() {
+    # MagicDesk's magicdesk_desktop_outputs_v1: the host announces the outputs of a
+    # nested desktop while it runs, one host toplevel each, and their positions.
+    cat <<'PATCH'
+--- a/src/backends/wayland/wayland_backend.cpp
++++ b/src/backends/wayland/wayland_backend.cpp
+@@ -483,6 +483,14 @@ void WaylandBackend::createOutputs()
+     // we need to multiply the initial window size with the scale in order to
+     // create an output window of this size in the end
+     const QSize pixelSize = m_options.outputSize * m_options.outputScale;
++    // MagicDesk: a host that announces desktop outputs decides how many there are and where.
++    m_display->desktopOutputsChanged = [this]() {
++        updateDesktopOutputs();
++    };
++    if (m_display->hasDesktopOutputs()) {
++        updateDesktopOutputs();
++        return;
++    }
+     for (int i = 0; i < m_options.outputCount; i++) {
+         WaylandOutput *output = createOutput(QStringLiteral("WL-%1").arg(i), pixelSize, m_options.outputScale, m_options.fullscreen);
+         m_outputs << output;
+@@ -492,9 +500,63 @@ void WaylandBackend::createOutputs()
+     Q_EMIT outputsQueried();
+ }
+ 
+-WaylandOutput *WaylandBackend::createOutput(const QString &name, const QSize &size, qreal scale, bool fullscreen)
++static const char s_desktopOutputId[] = "magicdeskDesktopOutput";
++
++void WaylandBackend::updateDesktopOutputs()
++{
++    const auto announced = m_display->desktopOutputs();
++    if (announced.isEmpty()) {
++        return;
++    }
++    const QSize pixelSize = m_options.outputSize * m_options.outputScale;
++    for (const WaylandDisplay::DesktopOutput &desktop : announced) {
++        WaylandOutput *output = nullptr;
++        for (WaylandOutput *candidate : std::as_const(m_outputs)) {
++            if (candidate->property(s_desktopOutputId).toUInt() == desktop.id) {
++                output = candidate;
++                break;
++            }
++        }
++        if (!output) {
++            // An output opened before the host announced any shows the first announced one.
++            for (WaylandOutput *candidate : std::as_const(m_outputs)) {
++                if (!candidate->property(s_desktopOutputId).isValid()) {
++                    output = candidate;
++                    output->setProperty(s_desktopOutputId, desktop.id);
++                    m_display->assignDesktopOutput(*output->surface(), desktop.id);
++                    break;
++                }
++            }
++        }
++        if (!output) {
++            output = createOutput(QStringLiteral("WL-%1").arg(desktop.id - 1), pixelSize, m_options.outputScale, m_options.fullscreen, desktop.id);
++            m_outputs << output;
++            Q_EMIT outputAdded(output);
++        }
++        output->setProperty("magicdeskDesktopPosition", desktop.position);
++        output->setProperty("magicdeskDesktopPriority", desktop.priority);
++    }
++    const auto outputs = m_outputs;
++    for (WaylandOutput *output : outputs) {
++        const QVariant id = output->property(s_desktopOutputId);
++        if (id.isValid() && announced.contains(id.toUInt())) {
++            continue;
++        }
++        // The host's display disconnected: Workspace moves the output's windows to the others.
++        m_outputs.removeAll(output);
++        Q_EMIT outputRemoved(output);
++        output->unref();
++    }
++    Q_EMIT outputsQueried();
++}
++
++WaylandOutput *WaylandBackend::createOutput(const QString &name, const QSize &size, qreal scale, bool fullscreen, uint32_t desktopOutput)
+ {
+     WaylandOutput *waylandOutput = new WaylandOutput(name, this);
++    if (desktopOutput) {
++        waylandOutput->setProperty(s_desktopOutputId, desktopOutput);
++        m_display->assignDesktopOutput(*waylandOutput->surface(), desktopOutput);
++    }
+     waylandOutput->init(size, scale, fullscreen);
+ 
+     // Wait until the output window is configured by the host compositor.
+--- a/src/backends/wayland/wayland_backend.h
++++ b/src/backends/wayland/wayland_backend.h
+@@ -255,10 +255,11 @@ Q_SIGNALS:
+ 
+ private:
+     void createOutputs();
++    void updateDesktopOutputs();
+     void setPointerLock(bool requested);
+     void updateClientPointerLock();
+     void destroyOutputs();
+-    WaylandOutput *createOutput(const QString &name, const QSize &size, qreal scale, bool fullscreen);
++    WaylandOutput *createOutput(const QString &name, const QSize &size, qreal scale, bool fullscreen, uint32_t desktopOutput = 0);
+ 
+     WaylandBackendOptions m_options;
+     std::unique_ptr<WaylandDisplay> m_display;
+--- a/src/backends/wayland/wayland_display.cpp
++++ b/src/backends/wayland/wayland_display.cpp
+@@ -54,6 +54,35 @@ namespace KWin
+ namespace Wayland
+ {
+ 
++// MagicDesk's magicdesk_desktop_outputs_v1, version 1. The host announces the outputs a
++// nested desktop shows, one host toplevel each; assign tells it which toplevel shows which.
++static const wl_interface *s_desktopOutputsTypes[] = {
++    nullptr,
++    nullptr,
++    nullptr,
++    nullptr,
++    &wl_surface_interface,
++    nullptr,
++};
++static const wl_message s_desktopOutputsRequests[] = {
++    {"destroy", "", s_desktopOutputsTypes},
++    {"assign", "ou", s_desktopOutputsTypes + 4},
++};
++static const wl_message s_desktopOutputsEvents[] = {
++    {"output", "uiiu", s_desktopOutputsTypes},
++    {"removed", "u", s_desktopOutputsTypes},
++    {"done", "", s_desktopOutputsTypes},
++};
++static const wl_interface s_desktopOutputsInterface = {
++    "magicdesk_desktop_outputs_v1", 1, 2, s_desktopOutputsRequests, 3, s_desktopOutputsEvents,
++};
++struct DesktopOutputsListener
++{
++    void (*output)(void *data, wl_proxy *proxy, uint32_t id, int32_t x, int32_t y, uint32_t priority);
++    void (*removed)(void *data, wl_proxy *proxy, uint32_t id);
++    void (*done)(void *data, wl_proxy *proxy);
++};
++
+ class WaylandEventThread : public QThread
+ {
+     Q_OBJECT
+@@ -204,6 +233,9 @@ WaylandDisplay::~WaylandDisplay()
+     if (m_keyboardShortcutsInhibitManager) {
+         zwp_keyboard_shortcuts_inhibit_manager_v1_destroy(m_keyboardShortcutsInhibitManager);
+     }
++    if (m_desktopOutputsGlobal) {
++        wl_proxy_marshal_flags(m_desktopOutputsGlobal, 0, nullptr, wl_proxy_get_version(m_desktopOutputsGlobal), WL_MARSHAL_FLAG_DESTROY);
++    }
+     if (m_registry) {
+         wl_registry_destroy(m_registry);
+     }
+@@ -375,6 +407,51 @@ zwp_keyboard_shortcuts_inhibit_manager_v1 *WaylandDisplay::keyboardShortcutsInhi
+     return m_keyboardShortcutsInhibitManager;
+ }
+ 
++bool WaylandDisplay::hasDesktopOutputs() const
++{
++    return m_desktopOutputsGlobal && !m_desktopOutputs.isEmpty();
++}
++
++QMap<uint32_t, WaylandDisplay::DesktopOutput> WaylandDisplay::desktopOutputs() const
++{
++    return m_desktopOutputs;
++}
++
++void WaylandDisplay::assignDesktopOutput(wl_surface *surface, uint32_t id)
++{
++    if (m_desktopOutputsGlobal && surface && id) {
++        wl_proxy_marshal_flags(m_desktopOutputsGlobal, 1, nullptr, wl_proxy_get_version(m_desktopOutputsGlobal), 0, surface, id);
++    }
++}
++
++void WaylandDisplay::desktop_output(void *data, wl_proxy *proxy, uint32_t id, int32_t x, int32_t y, uint32_t priority)
++{
++    WaylandDisplay *display = static_cast<WaylandDisplay *>(data);
++    display->m_pendingDesktopOutputs.insert(id, DesktopOutput{id, QPoint(x, y), priority});
++}
++
++void WaylandDisplay::desktop_output_removed(void *data, wl_proxy *proxy, uint32_t id)
++{
++    WaylandDisplay *display = static_cast<WaylandDisplay *>(data);
++    display->m_pendingDesktopOutputs.remove(id);
++}
++
++void WaylandDisplay::desktop_outputs_done(void *data, wl_proxy *proxy)
++{
++    WaylandDisplay *display = static_cast<WaylandDisplay *>(data);
++    if (display->m_pendingDesktopOutputs.isEmpty()) {
++        qCWarning(KWIN_WAYLAND_BACKEND, "The host announced no desktop outputs");
++        return;
++    }
++    display->m_desktopOutputs = display->m_pendingDesktopOutputs;
++    // Creating an output waits for its host configure, which must not happen inside dispatch.
++    QMetaObject::invokeMethod(display, [display]() {
++        if (display->desktopOutputsChanged) {
++            display->desktopOutputsChanged();
++        }
++    }, Qt::QueuedConnection);
++}
++
+ void WaylandDisplay::registry_global(void *data, wl_registry *registry, uint32_t name, const char *interface, uint32_t version)
+ {
+     WaylandDisplay *display = static_cast<WaylandDisplay *>(data);
+@@ -431,6 +508,14 @@ void WaylandDisplay::registry_global(void *data, wl_registry *registry, uint32_t
+         display->m_toplevelIconManager = reinterpret_cast<xdg_toplevel_icon_manager_v1 *>(wl_registry_bind(registry, name, &xdg_toplevel_icon_manager_v1_interface, 1));
+     } else if (strcmp(interface, zwp_keyboard_shortcuts_inhibit_manager_v1_interface.name) == 0) {
+         display->m_keyboardShortcutsInhibitManager = reinterpret_cast<zwp_keyboard_shortcuts_inhibit_manager_v1 *>(wl_registry_bind(registry, name, &zwp_keyboard_shortcuts_inhibit_manager_v1_interface, 1));
++    } else if (strcmp(interface, s_desktopOutputsInterface.name) == 0 && !display->m_desktopOutputsGlobal) {
++        static const DesktopOutputsListener listener{
++            .output = desktop_output,
++            .removed = desktop_output_removed,
++            .done = desktop_outputs_done,
++        };
++        display->m_desktopOutputsGlobal = static_cast<wl_proxy *>(wl_registry_bind(registry, name, &s_desktopOutputsInterface, 1));
++        wl_proxy_add_listener(display->m_desktopOutputsGlobal, reinterpret_cast<void (**)(void)>(const_cast<DesktopOutputsListener *>(&listener)), display);
+     }
+ }
+ 
+--- a/src/backends/wayland/wayland_display.h
++++ b/src/backends/wayland/wayland_display.h
+@@ -7,12 +7,17 @@
+ #pragma once
+ 
+ #include <QHash>
++#include <QMap>
+ #include <QObject>
++#include <QPoint>
+ 
++#include <functional>
+ #include <memory>
+ 
+ struct wl_display;
++struct wl_proxy;
+ struct wl_registry;
++struct wl_surface;
+ struct wl_shm;
+ struct zwp_linux_dmabuf_v1;
+ struct wp_presentation;
+@@ -82,12 +87,28 @@ public:
+     xdg_toplevel_icon_manager_v1 *toplevelIconManager() const;
+     zwp_keyboard_shortcuts_inhibit_manager_v1 *keyboardShortcutsInhibitManager() const;
+ 
++    // MagicDesk: the outputs the host announces through magicdesk_desktop_outputs_v1.
++    struct DesktopOutput
++    {
++        uint32_t id;
++        QPoint position;
++        uint32_t priority;
++    };
++    bool hasDesktopOutputs() const;
++    QMap<uint32_t, DesktopOutput> desktopOutputs() const;
++    void assignDesktopOutput(wl_surface *surface, uint32_t id);
++    // Runs on the main thread, outside event dispatch, after each announced batch.
++    std::function<void()> desktopOutputsChanged;
++
+ public Q_SLOTS:
+     void flush();
+ 
+ private:
+     static void registry_global(void *data, wl_registry *registry, uint32_t name, const char *interface, uint32_t version);
+     static void registry_global_remove(void *data, wl_registry *registry, uint32_t name);
++    static void desktop_output(void *data, wl_proxy *proxy, uint32_t id, int32_t x, int32_t y, uint32_t priority);
++    static void desktop_output_removed(void *data, wl_proxy *proxy, uint32_t id);
++    static void desktop_outputs_done(void *data, wl_proxy *proxy);
+ 
+     wl_display *m_display = nullptr;
+     wl_registry *m_registry = nullptr;
+@@ -99,6 +120,9 @@ private:
+     wp_single_pixel_buffer_manager_v1 *m_singlePixelManager = nullptr;
+     xdg_toplevel_icon_manager_v1 *m_toplevelIconManager = nullptr;
+     zwp_keyboard_shortcuts_inhibit_manager_v1 *m_keyboardShortcutsInhibitManager = nullptr;
++    wl_proxy *m_desktopOutputsGlobal = nullptr;
++    QMap<uint32_t, DesktopOutput> m_pendingDesktopOutputs;
++    QMap<uint32_t, DesktopOutput> m_desktopOutputs;
+     std::unique_ptr<ColorManager> m_colorManager;
+     std::unique_ptr<WaylandEventThread> m_eventThread;
+     std::unique_ptr<WaylandClient::LinuxDmabufV1> m_linuxDmabuf;
+--- a/src/workspace.cpp
++++ b/src/workspace.cpp
+@@ -651,6 +651,14 @@ void Workspace::updateOutputConfiguration()
+                 cfg.changeSet(output)->enabled = false;
+             }
+         }
++        // MagicDesk: a nested output shows on one host display and stays where the host places it.
++        for (const auto &output : std::as_const(toEnable)) {
++            const QVariant position = output->property("magicdeskDesktopPosition");
++            if (position.isValid()) {
++                cfg.changeSet(output)->pos = position.toPoint();
++                cfg.changeSet(output)->priority = output->property("magicdeskDesktopPriority").toUInt();
++            }
++        }
+ 
+         error = applyOutputConfiguration(cfg);
+         switch (error) {
+PATCH
+}
+
 kwin_pointer_patch() {
     cat <<'PATCH'
 --- a/src/backends/wayland/wayland_backend.cpp
@@ -3503,7 +3798,7 @@ KWIN_68
 
 kwin_patch() {
     if [ "${1:-}" = 6.8.4 ]; then kwin_patch_6_8; return; fi
-    case "${1:-}" in 6.6.6|6.6.7) kwin_patch_6_6; kwin_pointer_patch 6.6.6; return ;; esac
+    case "${1:-}" in 6.6.6|6.6.7) kwin_patch_6_6; kwin_pointer_patch 6.6.6; kwin_outputs_patch; return ;; esac
     case "${1:-6.3.6}" in 6.2.5|6.3.6) ;; *) return 1 ;; esac
     cat <<'PATCH'
 KWin: nested DMA-BUF v3/EGL rendering without a DRM device.
@@ -6140,15 +6435,6 @@ fi
 if [ "$(id -u)" = 0 ]; then
     export XDG_CONFIG_DIRS="/etc/magicdesk/root-session:${XDG_CONFIG_DIRS:-/etc/xdg}"
 fi
-# A front end that shows one Wayland desktop across several displays asks the
-# nested compositor for one host window per display. X11 desktops span
-# displays through the X server's monitors and ignore the request.
-outputs=${MAGICDESK_DESKTOP_OUTPUTS:-1}
-case "$outputs" in
-    [1-4]) ;;
-    *) echo 'MAGICDESK_DESKTOP_OUTPUTS must be 1 to 4.' >&2; exit 2 ;;
-esac
-unset MAGICDESK_DESKTOP_OUTPUTS
 case "$desktop" in
     xfce)
         unset WAYLAND_DISPLAY WAYLAND_SOCKET
@@ -6171,10 +6457,8 @@ case "$desktop" in
         renderer=pixman
         [ -z "${MAGICDESK_MESA_PREFIX:-}" ] || renderer=gl
         mkdir -p -m 1777 /tmp/.X11-unix
-        [ "$outputs" = 1 ] || set -- --output-count="$outputs" "$@"
         set -- weston --backend=wayland --renderer="$renderer" --shell=desktop-shell.so --xwayland "$@" ;;
     gnome)
-        [ "$outputs" = 1 ] || { echo 'GNOME cannot open several host windows; use Plasma or Weston.' >&2; exit 2; }
         export XDG_SESSION_TYPE=wayland XDG_CURRENT_DESKTOP=GNOME
         set -- gnome-shell --devkit "$@" ;;
     plasma-x11|plasma-wayland)
@@ -6211,20 +6495,6 @@ case "$desktop" in
             else
                 # The stock nested compositor has no DRM output in this session.
                 export KWIN_COMPOSE=Q QT_QUICK_BACKEND=software
-            fi
-            if [ "$outputs" != 1 ]; then
-                # Plasma starts kwin_wayland through kwin_wayland_wrapper with fixed
-                # arguments, and KWin has no environment equivalent of --output-count.
-                # The wrapper finds kwin_wayland on PATH, so a session-private shim adds it.
-                kwin=$(command -v kwin_wayland) || { echo 'kwin_wayland is unavailable.' >&2; exit 1; }
-                case "$kwin" in /*) ;; *) echo 'kwin_wayland is not an executable file.' >&2; exit 1 ;; esac
-                # Its content depends only on the count, so concurrent sessions share it.
-                shim="${XDG_RUNTIME_DIR:-/tmp}/magicdesk-kwin-$(id -u)-$outputs"
-                mkdir -p -m 700 "$shim"
-                printf '#!/bin/sh\nexec "$MAGICDESK_KWIN" "$@" --output-count %s\n' "$outputs" > "$shim/kwin_wayland.$$"
-                chmod 755 "$shim/kwin_wayland.$$"
-                mv -f "$shim/kwin_wayland.$$" "$shim/kwin_wayland"
-                export MAGICDESK_KWIN="$kwin" PATH="$shim:$PATH"
             fi
             set -- startplasma-wayland "$@"
         fi ;;
