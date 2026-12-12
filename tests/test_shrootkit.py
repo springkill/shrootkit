@@ -2082,6 +2082,19 @@ packages ninja meson pkgconf
                 # Output management sees the host's scale, so it does not move outputs apart.
                 self.assertIn('initialState.scaleSetting = scale;', additions)
                 self.assertIn('next.scaleSetting = m_pendingScale;', additions)
+                # A desktop across several outputs keeps the host pointer captured so the
+                # pointer crosses between host displays as KWin's own cursor.
+                lock = additions.split('void WaylandBackend::updateDesktopPointerLock()', 1)[1]
+                lock = lock.split('WaylandOutput *WaylandBackend::createOutput', 1)[0]
+                self.assertIn('}) > 1;', lock)
+                self.assertIn('setPointerLock(true);', lock)
+                self.assertIn('setPointerLock(false);', lock)
+                self.assertIn('     Q_EMIT outputsQueried();\n+    updateDesktopPointerLock();', result.stdout)
+                self.assertIn('             Q_EMIT outputAdded(output);\n'
+                              '+            if (m_pointerLockRequested && m_seat && m_seat->pointerDevice()) {\n'
+                              '+                output->lockPointer(m_seat->pointerDevice()->nativePointer(), true);',
+                              result.stdout)
+                self.assertIn('&WaylandSeat::deviceAdded', additions)
                 self.assertEqual([], self.calls())
         for version in ('6.2.5', '6.3.6', '6.8.4'):
             result = self.run_script('--print-kwin-patch', version, TEST_UID='10001')

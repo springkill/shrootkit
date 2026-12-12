@@ -2568,6 +2568,97 @@ kwin_outputs_patch() {
 PATCH
 }
 
+kwin_desktop_pointer_patch() {
+    # A desktop across several host displays keeps the host pointer captured, so
+    # KWin moves its own cursor between the outputs instead of the host's.
+    cat <<'PATCH'
+--- a/src/backends/wayland/wayland_backend.cpp
++++ b/src/backends/wayland/wayland_backend.cpp
+@@ -462,6 +462,12 @@
+     createOutputs();
+ 
+     m_seat = std::make_unique<WaylandSeat>(m_display->seat(), this);
++    connect(m_seat.get(), &WaylandSeat::deviceAdded, this, [this](WaylandInputDevice *device) {
++        if (device == m_seat->pointerDevice()) {
++            updateDesktopPointerLock();
++        }
++    });
++    updateDesktopPointerLock();
+ 
+     QAbstractEventDispatcher *dispatcher = QAbstractEventDispatcher::instance();
+     QObject::connect(dispatcher, &QAbstractEventDispatcher::aboutToBlock, m_display.get(), &WaylandDisplay::flush);
+@@ -532,6 +538,9 @@
+             output = createOutput(QStringLiteral("WL-%1").arg(desktop.id - 1), pixelSize, m_options.outputScale, m_options.fullscreen, desktop.id);
+             m_outputs << output;
+             Q_EMIT outputAdded(output);
++            if (m_pointerLockRequested && m_seat && m_seat->pointerDevice()) {
++                output->lockPointer(m_seat->pointerDevice()->nativePointer(), true);
++            }
+         }
+         output->setProperty("magicdeskDesktopPosition", desktop.position);
+         output->setProperty("magicdeskDesktopPriority", desktop.priority);
+@@ -548,8 +557,38 @@
+         output->unref();
+     }
+     Q_EMIT outputsQueried();
++    updateDesktopPointerLock();
+ }
+ 
++void WaylandBackend::updateDesktopPointerLock()
++{
++    // MagicDesk: a desktop across several host displays moves the pointer between its
++    // outputs itself. The host captures its pointer for the locked output, so the pointer
++    // never stops at a host display's edge. Right control still releases and takes it.
++    const bool spans = std::ranges::count_if(m_outputs, [](WaylandOutput *output) {
++        return output->property(s_desktopOutputId).isValid();
++    }) > 1;
++    if (spans != m_desktopSpans) {
++        m_desktopSpans = spans;
++        m_desktopLockPending = spans;
++        if (!spans && m_desktopPointerLockHeld && m_pointerLockRequested) {
++            setPointerLock(false);
++        }
++        if (!spans) {
++            m_desktopPointerLockHeld = false;
++        }
++    }
++    // The seat and its pointer can arrive after the outputs.
++    if (m_desktopLockPending && m_seat && m_seat->pointerDevice()) {
++        m_desktopLockPending = false;
++        if (!m_pointerLockRequested) {
++            setPointerLock(true);
++            m_automaticPointerLock = false;
++            m_desktopPointerLockHeld = m_pointerLockRequested;
++        }
++    }
++}
++
+ WaylandOutput *WaylandBackend::createOutput(const QString &name, const QSize &size, qreal scale, bool fullscreen, uint32_t desktopOutput)
+ {
+     WaylandOutput *waylandOutput = new WaylandOutput(name, this);
+--- a/src/backends/wayland/wayland_backend.h
++++ b/src/backends/wayland/wayland_backend.h
+@@ -256,6 +256,7 @@
+ private:
+     void createOutputs();
+     void updateDesktopOutputs();
++    void updateDesktopPointerLock();
+     void setPointerLock(bool requested);
+     void updateClientPointerLock();
+     void destroyOutputs();
+@@ -269,6 +270,9 @@
+     bool m_pointerLockRequested = false;
+     bool m_clientPointerLocked = false;
+     bool m_automaticPointerLock = false;
++    bool m_desktopSpans = false;
++    bool m_desktopLockPending = false;
++    bool m_desktopPointerLockHeld = false;
+     QMetaObject::Connection m_surfaceConstraintsConnection;
+     QMetaObject::Connection m_clientLockConnection;
+     std::unique_ptr<DrmDevice> m_drmDevice;
+PATCH
+}
+
 kwin_pointer_patch() {
     cat <<'PATCH'
 --- a/src/backends/wayland/wayland_backend.cpp
@@ -3818,7 +3909,7 @@ KWIN_68
 
 kwin_patch() {
     if [ "${1:-}" = 6.8.4 ]; then kwin_patch_6_8; return; fi
-    case "${1:-}" in 6.6.6|6.6.7) kwin_patch_6_6; kwin_pointer_patch 6.6.6; kwin_outputs_patch; return ;; esac
+    case "${1:-}" in 6.6.6|6.6.7) kwin_patch_6_6; kwin_pointer_patch 6.6.6; kwin_outputs_patch; kwin_desktop_pointer_patch; return ;; esac
     case "${1:-6.3.6}" in 6.2.5|6.3.6) ;; *) return 1 ;; esac
     cat <<'PATCH'
 KWin: nested DMA-BUF v3/EGL rendering without a DRM device.
