@@ -2095,6 +2095,16 @@ packages ninja meson pkgconf
                               '+                output->lockPointer(m_seat->pointerDevice()->nativePointer(), true);',
                               result.stdout)
                 self.assertIn('&WaylandSeat::deviceAdded', additions)
+                # The host hides its cursor while captured for one output, so every
+                # output draws KWin's cursor while any of them holds the lock.
+                self.assertIn('std::ranges::any_of(backend->waylandOutputs(), &WaylandOutput::hasPointerLock)', additions)
+                self.assertIn('-    if (m_hasPointerLock && std::ranges::any_of(cursorLayers, &OutputLayer::isEnabled)) {\n'
+                              '+    if (pointerCaptured(m_backend) && std::ranges::any_of(cursorLayers, &OutputLayer::isEnabled)) {',
+                              result.stdout)
+                self.assertIn('-        if (m_hasPointerLock && cursorLayers.front()->isEnabled()) {\n'
+                              '+        if (pointerCaptured(m_backend) && cursorLayers.front()->isEnabled()) {',
+                              result.stdout)
+                self.assertIn('&WaylandBackend::pointerLockChanged, this, [this]() { m_renderLoop->scheduleRepaint(); }', additions)
                 self.assertEqual([], self.calls())
         for version in ('6.2.5', '6.3.6', '6.8.4'):
             result = self.run_script('--print-kwin-patch', version, TEST_UID='10001')

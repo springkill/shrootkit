@@ -2656,6 +2656,60 @@ kwin_desktop_pointer_patch() {
      QMetaObject::Connection m_surfaceConstraintsConnection;
      QMetaObject::Connection m_clientLockConnection;
      std::unique_ptr<DrmDevice> m_drmDevice;
+--- a/src/backends/wayland/wayland_output.cpp
++++ b/src/backends/wayland/wayland_output.cpp
+@@ -156,6 +156,8 @@
+         .capabilities = caps,
+     });
+ 
++    // MagicDesk: another output's pointer lock also decides where this output's cursor is drawn.
++    connect(backend, &WaylandBackend::pointerLockChanged, this, [this]() { m_renderLoop->scheduleRepaint(); });
+     m_configureThrottleTimer.setSingleShot(true);
+     connect(&m_configureThrottleTimer, &QTimer::timeout, this, [this]() {
+         applyConfigure(m_pendingConfigureSize, m_pendingConfigureSerial);
+@@ -258,12 +260,19 @@
+     .done = &WaylandOutput::handleFrame,
+ };
+ 
++// MagicDesk: the host captures its pointer for whichever output holds the lock, and
++// hides its own cursor, so every output draws KWin's cursor while any one is locked.
++static bool pointerCaptured(const WaylandBackend *backend)
++{
++    return std::ranges::any_of(backend->waylandOutputs(), &WaylandOutput::hasPointerLock);
++}
++
+ bool WaylandOutput::testPresentation(const std::shared_ptr<OutputFrame> &frame)
+ {
+     auto cursorLayers = Compositor::self()->backend()->compatibleOutputLayers(this) | std::views::filter([](OutputLayer *layer) {
+         return layer->type() == OutputLayerType::CursorOnly;
+     });
+-    if (m_hasPointerLock && std::ranges::any_of(cursorLayers, &OutputLayer::isEnabled)) {
++    if (pointerCaptured(m_backend) && std::ranges::any_of(cursorLayers, &OutputLayer::isEnabled)) {
+         return false;
+     }
+     return true;
+@@ -300,7 +309,7 @@
+         return layer->type() == OutputLayerType::CursorOnly;
+     });
+     if (!cursorLayers.empty()) {
+-        if (m_hasPointerLock && cursorLayers.front()->isEnabled()) {
++        if (pointerCaptured(m_backend) && cursorLayers.front()->isEnabled()) {
+             return false;
+         }
+         m_cursor->setEnabled(cursorLayers.front()->isEnabled());
+--- a/src/backends/wayland/wayland_output.h
++++ b/src/backends/wayland/wayland_output.h
+@@ -92,6 +92,10 @@
+     WaylandBackend *backend() const;
+ 
+     void lockPointer(KWayland::Client::Pointer *pointer, bool lock);
++    bool hasPointerLock() const
++    {
++        return m_hasPointerLock;
++    }
+ 
+     bool testPresentation(const std::shared_ptr<OutputFrame> &frame) override;
+     bool present(const QList<OutputLayer *> &layersToUpdate, const std::shared_ptr<OutputFrame> &frame) override;
 PATCH
 }
 
