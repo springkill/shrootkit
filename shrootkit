@@ -6628,6 +6628,8 @@ case "$desktop" in
         set -- gnome-shell --devkit "$@" ;;
     plasma-x11|plasma-wayland)
         export XDG_CURRENT_DESKTOP=KDE XDG_SESSION_DESKTOP=KDE KDE_FULL_SESSION=true KDE_SESSION_VERSION=6
+        # MagicDesk's session defaults rank below the distribution's and the user's settings.
+        export XDG_CONFIG_DIRS="${XDG_CONFIG_DIRS:-/etc/xdg}:/etc/magicdesk/session"
         unset WAYLAND_SOCKET
         mkdir -p -m 1777 /tmp/.X11-unix
         mkdir -p "$HOME/.config"
@@ -7116,6 +7118,10 @@ in {
       Type=Application
       Name=XFCE PolKit
       Hidden=true
+    '';
+    "magicdesk/session/kwinrc".text = ''
+      [EdgeBarrier]
+      EdgeBarrier=0
     '';
     "magicdesk/session/weston/weston.ini".text = ''
       [autolaunch]
@@ -7894,6 +7900,12 @@ cat > /etc/magicdesk/session/weston/weston.ini <<'MD_WESTON_SESSION'
 [autolaunch]
 path=/usr/local/libexec/magicdesk-desktop-ready
 MD_WESTON_SESSION
+# Each output is on its own host display. KWin's barrier between outputs would stall
+# the pointer and a dragged window at every crossing.
+cat > /etc/magicdesk/session/kwinrc <<'MD_KWIN_SESSION'
+[EdgeBarrier]
+EdgeBarrier=0
+MD_KWIN_SESSION
 # Normally created by tmpfiles at boot; direct non-root desktop launches need
 # the same root-owned shared socket directories without booting the OS.
 install -d -o root -g root -m 1777 /tmp/.X11-unix /tmp/.ICE-unix

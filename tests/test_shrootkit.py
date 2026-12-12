@@ -1612,6 +1612,17 @@ packages ninja meson pkgconf
                 expected = '/etc/magicdesk/root-session:' + (directories or '/etc/xdg') if uid == 0 else directories
                 self.assertEqual(expected, values.get('XDG_CONFIG_DIRS'))
 
+    def test_plasma_session_crosses_outputs_without_an_edge_barrier(self):
+        setup = self.run_script('--print-system-setup').stdout
+        start = setup.index("cat > /etc/magicdesk/session/kwinrc <<'MD_KWIN_SESSION'")
+        end = setup.index('MD_KWIN_SESSION\n', start + 40) + len('MD_KWIN_SESSION\n')
+        config = self.directory / 'kwinrc'
+        command = setup[start:end].replace('/etc/magicdesk/session/kwinrc', str(config))
+        subprocess.run(['sh', '-eu', '-c', command], check=True, timeout=5)
+        self.assertEqual('[EdgeBarrier]\nEdgeBarrier=0\n', config.read_text())
+        module = self.run_script('--print-nixos-module').stdout
+        self.assertIn('"magicdesk/session/kwinrc".text = \'\'\n      [EdgeBarrier]\n      EdgeBarrier=0\n', module)
+
     def test_desktop_profile_selects_renderer_and_private_kwin_without_driver_overrides(self):
         capture = self.directory / 'magicdesk-audio-session'
         capture.write_text('#!' + sys.executable + '\nimport json, os, sys\n'
@@ -1650,6 +1661,7 @@ packages ninja meson pkgconf
                     self.assertEqual(0, result.returncode, result.stderr)
                     captured = json.loads(result.stdout)
                     env = captured['env']
+                    self.assertTrue(env['XDG_CONFIG_DIRS'].endswith('/etc/xdg:/etc/magicdesk/session'), env['XDG_CONFIG_DIRS'])
                     if mode == 'weston':
                         self.assertIn('--renderer=' + ('gl' if gpu == 'turnip' else 'pixman'), captured['argv'])
                     elif mode == 'plasma-wayland' and gpu != 'turnip':
