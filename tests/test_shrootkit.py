@@ -2079,6 +2079,9 @@ packages ninja meson pkgconf
                 self.assertLess(create.index('assignDesktopOutput'), create.index('waylandOutput->init('))
                 # Workspace keeps the host's arrangement over generated or stored ones.
                 self.assertIn('cfg.changeSet(output)->pos = position.toPoint();', additions)
+                # Output management sees the host's scale, so it does not move outputs apart.
+                self.assertIn('initialState.scaleSetting = scale;', additions)
+                self.assertIn('next.scaleSetting = m_pendingScale;', additions)
                 self.assertEqual([], self.calls())
         for version in ('6.2.5', '6.3.6', '6.8.4'):
             result = self.run_script('--print-kwin-patch', version, TEST_UID='10001')
