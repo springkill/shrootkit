@@ -2528,6 +2528,26 @@ kwin_outputs_patch() {
      std::unique_ptr<ColorManager> m_colorManager;
      std::unique_ptr<WaylandEventThread> m_eventThread;
      std::unique_ptr<WaylandClient::LinuxDmabufV1> m_linuxDmabuf;
+--- a/src/backends/wayland/wayland_output.cpp
++++ b/src/backends/wayland/wayland_output.cpp
+@@ -436,6 +436,9 @@
+     initialState.modes = {mode};
+     initialState.currentMode = mode;
+     initialState.scale = scale;
++    // MagicDesk: the host chooses the scale; report it as the setting so output
++    // management clients lay out the outputs with their real logical sizes.
++    initialState.scaleSetting = scale;
+     setState(initialState);
+ 
+     m_xdgShellSurface->setFullscreen(fullscreen);
+@@ -469,6 +472,7 @@
+         next.modes = {mode};
+         next.currentMode = mode;
+         next.scale = m_pendingScale;
++        next.scaleSetting = m_pendingScale;
+         setState(next);
+ 
+         Q_EMIT m_backend->outputsQueried();
 --- a/src/workspace.cpp
 +++ b/src/workspace.cpp
 @@ -651,6 +651,14 @@ void Workspace::updateOutputConfiguration()
