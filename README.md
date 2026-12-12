@@ -73,7 +73,9 @@ or disconnect, and places them where the host arranges them. Each output uses
 the scale of the host display that shows it, and Plasma's display settings report
 that scale. While the desktop spans several outputs, KWin keeps the host pointer
 captured and moves its own cursor between them; right Ctrl releases and takes
-the pointer again. Other compositors and KWin builds open one window. Run **Continue
+the pointer again. MagicDesk's Plasma sessions turn off KWin's edge barrier, so
+the pointer and a dragged window cross between outputs without stopping; a
+system or user `kwinrc` setting still takes precedence. Other compositors and KWin builds open one window. Run **Continue
 setup** (`--resume`) to rebuild the compositor of an existing installation.
 
 ## Installer front ends
