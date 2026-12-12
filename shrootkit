@@ -8010,7 +8010,8 @@ case "$family" in
         refresh_packages
         # apk add alone leaves failed package scripts marked broken after an interrupted transaction.
         apk fix </dev/null
-        packages ca-certificates bash coreutils util-linux tzdata musl-locales musl-locales-lang lang shadow ;;
+        # Provide the nft frontend before utilities can fall back to bundled legacy xtables.
+        packages ca-certificates bash coreutils util-linux tzdata musl-locales musl-locales-lang lang shadow iptables ;;
     dnf)
         packages ca-certificates bash coreutils util-linux tzdata glibc-langpack-en shadow-utils iptables-nft
         # OCI bases can omit file capabilities even though RPM records them.

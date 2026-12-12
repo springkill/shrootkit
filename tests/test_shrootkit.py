@@ -1056,6 +1056,13 @@ if os.environ.get("TEST_FAIL") == stage and "MAGICDESK_BUILD_PHASE=dependencies"
         self.assertIn('source = "${tools}/share/pipewire-loop.conf"', nixos)
         self.assertIn('wireplumber/wireplumber.conf.d/90-magicdesk-loop.conf', nixos)
 
+    def test_alpine_provides_the_nft_frontend_without_container_extras(self):
+        setup = self.run_script('--print-system-setup').stdout
+        start = setup.index('    apk)\n        refresh_packages')
+        block = setup[start:setup.index(';;', start)]
+        self.assertRegex(block, r'(?m)^\s*packages [^\n]*\biptables(?:\s|$)')
+        self.assertNotIn('iptables-legacy', block)
+
     def test_fedora_prepares_guest_nftables_frontend_after_extra_packages(self):
         result = self.run_script('--print-system-setup')
         self.assertEqual(0, result.returncode, result.stderr)
