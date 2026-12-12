@@ -2076,8 +2076,14 @@ packages ninja meson pkgconf
                 additions = '\n'.join(line[1:] for line in result.stdout.splitlines()
                                       if line.startswith('+') and not line.startswith('+++'))
                 # The protocol matches MagicDesk's magicdesk-desktop-outputs-v1.xml.
-                self.assertIn('"magicdesk_desktop_outputs_v1", 1, 2, s_desktopOutputsRequests, 3, s_desktopOutputsEvents', additions)
+                self.assertIn('"magicdesk_desktop_outputs_v1", 2, 3, s_desktopOutputsRequests, 3, s_desktopOutputsEvents', additions)
                 self.assertIn('{"assign", "ou", s_desktopOutputsTypes + 4}', additions)
+                self.assertIn('{"set_scale", "2uu", s_desktopOutputsTypes}', additions)
+                # A version 1 host never receives set_scale.
+                self.assertIn('&s_desktopOutputsInterface, version < 2 ? version : 2)', additions)
+                scale = additions.split('void WaylandDisplay::setDesktopOutputScale(', 1)[1].split('\n}\n', 1)[0]
+                self.assertIn('wl_proxy_get_version(m_desktopOutputsGlobal) >= 2', scale)
+                self.assertIn('wl_proxy_marshal_flags(m_desktopOutputsGlobal, 2,', scale)
                 self.assertIn('{"output", "uiiu", s_desktopOutputsTypes}', additions)
                 # Outputs follow each announced batch outside event dispatch.
                 done = additions.split('void WaylandDisplay::desktop_outputs_done(', 1)[1]
@@ -2094,6 +2100,12 @@ packages ninja meson pkgconf
                 # Output management sees the host's scale, so it does not move outputs apart.
                 self.assertIn('initialState.scaleSetting = scale;', additions)
                 self.assertIn('next.scaleSetting = m_pendingScale;', additions)
+                # Only a scale the user chooses in display settings goes to the host, which keeps
+                # it for the output's display; stored per-connector scales stay unused.
+                apply = result.stdout.split('void WaylandOutput::applyChanges(', 1)[1].split('next.desiredModeSize', 1)[0]
+                self.assertIn('+    if (config.source == OutputConfiguration::Source::User && props->scaleSetting && desktopOutput.isValid()) {', apply)
+                self.assertIn('+            m_backend->display()->setDesktopOutputScale(desktopOutput.toUInt(), scale);', apply)
+                self.assertIn('     // next.scale = props->scale.value_or(m_state.scale);', apply)
                 # A desktop across several outputs keeps the host pointer captured so the
                 # pointer crosses between host displays as KWin's own cursor.
                 lock = additions.split('void WaylandBackend::updateDesktopPointerLock()', 1)[1]

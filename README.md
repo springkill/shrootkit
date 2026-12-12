@@ -71,7 +71,8 @@ host announces the outputs of the nested desktop while it runs: KWin opens one
 host window per output, adds or removes outputs as the host's displays connect
 or disconnect, and places them where the host arranges them. Each output uses
 the scale of the host display that shows it, and Plasma's display settings report
-that scale. While the desktop spans several outputs, KWin keeps the host pointer
+that scale. A scale chosen there goes to MagicDesk, which keeps it for that
+display and applies it to every later Linux desktop shown there. While the desktop spans several outputs, KWin keeps the host pointer
 captured and moves its own cursor between them; right Ctrl releases and takes
 the pointer again. MagicDesk's Plasma sessions turn off KWin's edge barrier, so
 the pointer and a dragged window cross between outputs without stopping; a
