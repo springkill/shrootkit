@@ -8070,6 +8070,13 @@ if [ "$locale_name" != keep ]; then
     printf 'unset LC_ALL\nexport LANG=%s\n' "$locale_name" > /etc/profile.d/magicdesk-locale.sh
     printf 'LANG=%s\n' "$locale_name" > /etc/locale.conf
 fi
+# Container rootfs archives ship an empty hosts file for a runtime to fill. Shroot
+# seeds only a missing one, so supply loopback names, including this host's, as a
+# distribution would. An existing resolver policy stays.
+if [ -f /etc/hosts ] && [ ! -s /etc/hosts ] && [ ! -L /etc/hosts ]; then
+    host_name=$(hostname 2>/dev/null || cat /proc/sys/kernel/hostname)
+    publish_config /etc/hosts 644 - printf '127.0.0.1 localhost\n::1 localhost ip6-localhost ip6-loopback\n127.0.1.1 %s\n' "$host_name"
+fi
 if [ -n "$new_user" ]; then
     if getent passwd "$new_user" >/dev/null; then
         [ "$(id -u "$new_user")" -ge 1000 ] || {
