@@ -1162,6 +1162,30 @@ packages() {{ echo add; }}
                 self.assertEqual(status, result.returncode, result.stderr)
                 self.assertEqual(['refresh', 'apk fix'] + ([] if status else ['add']), result.stdout.splitlines())
 
+    def test_created_account_gets_passwordless_sudo_in_an_existing_admin_group(self):
+        setup = self.run_script('--print-system-setup').stdout
+        start = setup.index('if [ -n "$new_user" ]; then', setup.index('setup_locked=no'))
+        fragment = setup[start:setup.index('\nfi\n', start) + len('\nfi\n')]
+        for groups, sudo, expected in ((('sudo', 'wheel'), True, ['useradd -m -U -s /bin/bash alex', 'usermod -aG sudo alex']),
+                                       (('wheel',), False, ['useradd -m -U -s /bin/bash alex', 'packages sudo',
+                                                            'usermod -aG wheel alex']),
+                                       ((), True, ['useradd -m -U -s /bin/bash alex'])):
+            with self.subTest(groups=groups, sudo=sudo):
+                script = f'''new_user=alex
+getent() {{ case "$1:$2" in passwd:*) return 2;; {''.join(f'group:{g}) return 0;; ' for g in groups)}*) return 2;; esac; }}
+useradd() {{ echo "useradd $*"; }}
+usermod() {{ echo "usermod $*"; }}
+packages() {{ echo "packages $*"; }}
+command() {{ [ "$2" != sudo ] || return {0 if sudo else 1}; builtin command "$@"; }}
+mkdir() {{ echo "mkdir $*" >&2; }}
+publish_config() {{ echo "publish $1 $2 $3" >&2; shift 3; "$@" >&2; }}
+''' + fragment
+                result = subprocess.run(['sh', '-eu', '-c', script], capture_output=True, text=True, timeout=5)
+                self.assertEqual(0, result.returncode, result.stderr)
+                self.assertEqual(expected, result.stdout.splitlines())
+                self.assertEqual(['mkdir -p /etc/sudoers.d', 'publish /etc/sudoers.d/90-shrootkit-alex 440 -',
+                                  'alex ALL=(ALL:ALL) NOPASSWD: ALL'], result.stderr.splitlines())
+
     def test_rpm_setup_restores_package_declared_helper_capabilities(self):
         setup = self.run_script('--print-system-setup').stdout
         start = setup.index('case "$family" in', setup.index('setup_locked=no'))
