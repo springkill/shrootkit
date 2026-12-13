@@ -529,8 +529,11 @@ if os.environ.get("TEST_FAIL") == stage and "MAGICDESK_BUILD_PHASE=dependencies"
         zones = self.directory / 'zoneinfo'
         (zones / 'Europe').mkdir(parents=True)
         (zones / 'Europe/Paris').touch()
+        # Mark the temporary filename explicitly: bionic can otherwise parse
+        # digits in the random directory as a UTC offset before the stub starts.
         for locale, zone, expected in [('de_DE.utf8', ':Europe/Paris', 'de_DE.UTF-8'),
-                                       ('C.UTF-8', str(zones / 'Europe/Paris'), 'C.UTF-8'),
+                                       ('C.UTF-8', ':' + str(zones / 'Europe/Paris'), 'C.UTF-8'),
+                                       ('C.UTF-8', '/usr/share/zoneinfo/Europe/Paris', 'C.UTF-8'),
                                        ('de_DE.ISO-8859-1', 'Europe/Paris', 'keep')]:
             with self.subTest(locale=locale, zone=zone):
                 self.log.unlink(missing_ok=True)
