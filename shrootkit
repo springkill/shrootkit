@@ -31,9 +31,10 @@ defaults to automatic Turnip detection and a Wayland Plasma desktop.
   --locale L    system (host locale; default for new installs), keep,
                 or a UTF-8 locale such as en_US.UTF-8; resume defaults to keep
   --timezone Z  IANA zone, system (host zone; default for new installs), or keep
-  --create-user USER  Create an optional guest account, with a locked password
-                Select it later with login --user or the shortcut User field;
-                this does not change the image account or grant Android root
+  --create-user USER  Create an optional guest account with a locked password
+                and passwordless sudo
+                Select it with login --user; MagicDesk makes it the environment's
+                default account. This does not change the image account or grant Android root
   --fonts F     basic, cjk (default for Chinese/Japanese/Korean locales), keep
   --package P   Additional repository package (repeatable)
   --cache C     keep (default), clean (package downloads only, not Mesa work)
@@ -7103,7 +7104,11 @@ in {
   users.users = lib.genAttrs settings.users (_: {
     isNormalUser = lib.mkDefault true;
     initialHashedPassword = lib.mkDefault "!";
+    extraGroups = [ "wheel" ];
   });
+  # Created accounts administer their environment without a password; the
+  # Android application sandbox, not guest root, is the security boundary.
+  security.sudo.wheelNeedsPassword = lib.mkIf (settings.users != [ ]) (lib.mkDefault false);
   i18n.defaultLocale = lib.mkIf (settings.locale != "keep") settings.locale;
   time.timeZone = lib.mkIf (settings.timezone != "keep") settings.timezone;
   fonts.packages = lib.optionals (settings.fonts != "keep") [ pkgs.dejavu_fonts ]
@@ -8074,6 +8079,15 @@ if [ -n "$new_user" ]; then
     else
         useradd -m -U -s /bin/bash "$new_user"
     fi
+    # The account administers its own environment, as on ChromeOS Linux: the
+    # Android application sandbox, not guest root, is the security boundary.
+    command -v sudo >/dev/null || packages sudo
+    for admin_group in sudo wheel; do
+        if getent group "$admin_group" >/dev/null; then usermod -aG "$admin_group" "$new_user"; break; fi
+    done
+    mkdir -p /etc/sudoers.d
+    publish_config "/etc/sudoers.d/90-shrootkit-$new_user" 440 - \
+        printf '%s ALL=(ALL:ALL) NOPASSWD: ALL\n' "$new_user"
 fi
 
 # Keep the selected desktops on resume, but refresh their shared launch services.
