@@ -1164,21 +1164,35 @@ packages() {{ echo add; }}
 
     def test_empty_container_hosts_file_gets_loopback_and_host_names(self):
         setup = self.run_script('--print-system-setup').stdout
-        start = setup.index('if [ -f /etc/hosts ] && [ ! -s /etc/hosts ]', setup.index('setup_locked=no'))
-        fragment = setup[start:setup.index('\nfi\n', start) + len('\nfi\n')]
-        for state, expected in (('empty', ['publish /etc/hosts 644 -', '127.0.0.1 localhost',
-                                           '::1 localhost ip6-localhost ip6-loopback', '127.0.1.1 box.example']),
-                                ('policy', []), ('link', []), ('missing', [])):
-            with self.subTest(state=state):
-                script = f'''test() {{ case "$*" in
-  "-f /etc/hosts") [ {state} != missing ];; "! -s /etc/hosts") [ {state} = empty ] || [ {state} = link ];;
-  "! -L /etc/hosts") [ {state} != link ];; *) builtin test "$@";; esac; }}
-hostname() {{ echo box.example; }}
-publish_config() {{ echo "publish $1 $2 $3"; shift 3; "$@"; }}
-''' + fragment.replace('[ ', 'test ').replace(' ]', '')
-                result = subprocess.run(['bash', '-eu', '-c', script], capture_output=True, text=True, timeout=5)
-                self.assertEqual(0, result.returncode, result.stderr)
-                self.assertEqual(expected, result.stdout.splitlines())
+        start = setup.index('if [ "$locale_name" != keep ]; then', setup.index('setup_locked=no'))
+        fragment = setup[start:setup.index('if [ -n "$new_user" ]; then', start)]
+        script = (self.config_publisher(setup) + '\nlocale_name=keep\nhostname() { echo box.example; }\n'
+                  + fragment.replace('/etc/hosts', '"$1"'))
+        hosts = self.directory / 'guest hosts'
+        target = self.directory / 'managed'
+        target.touch()
+
+        def configure():
+            subprocess.run(['sh', '-eu', '-c', script, 'setup', str(hosts)], check=True, timeout=5)
+
+        configure()
+        self.assertFalse(hosts.exists())
+        hosts.symlink_to(target.name)
+        configure()
+        self.assertTrue(hosts.is_symlink())
+        self.assertEqual('', target.read_text())
+        hosts.unlink()
+        hosts.write_text('192.0.2.42 custom\n')
+        configure()
+        self.assertEqual('192.0.2.42 custom\n', hosts.read_text())
+        hosts.write_text('')
+        configure()
+        self.assertEqual(['127.0.0.1 localhost', '::1 localhost ip6-localhost ip6-loopback',
+                          '127.0.1.1 box.example'], hosts.read_text().splitlines())
+        self.assertEqual(0o644, hosts.stat().st_mode & 0o777)
+        inode = hosts.stat().st_ino
+        configure()
+        self.assertEqual(inode, hosts.stat().st_ino)
 
     def test_created_account_gets_passwordless_sudo_in_an_existing_admin_group(self):
         setup = self.run_script('--print-system-setup').stdout
