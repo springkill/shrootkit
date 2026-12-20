@@ -1228,25 +1228,29 @@ publish_config() {{ echo "publish $1 $2 $3" >&2; shift 3; "$@" >&2; }}
                 self.assertEqual(['mkdir -p /etc/sudoers.d', 'publish /etc/sudoers.d/90-shrootkit-alex 440 -',
                                   'alex ALL=(ALL:ALL) NOPASSWD: ALL'], result.stderr.splitlines())
 
-    def test_rpm_setup_restores_package_declared_helper_capabilities(self):
+    def test_rpm_setup_restores_helper_capabilities_from_distribution_policy(self):
         setup = self.run_script('--print-system-setup').stdout
         start = setup.index('case "$family" in', setup.index('setup_locked=no'))
         fragment = setup[start:setup.index('\nesac', start) + len('\nesac')]
-        for family, package in (('dnf', 'shadow-utils'), ('zypper', 'shadow')):
+        for family, packages, command in (
+                ('dnf', {'shadow-utils'}, 'rpm --setcaps shadow-utils'),
+                ('zypper', {'shadow', 'shadow-pw-mgmt', 'permctl'},
+                 'permctl --system --set /usr/bin/newuidmap /usr/bin/newgidmap')):
             for status in (0, 23):
                 with self.subTest(family=family, status=status):
                     script = f'''family={family}
 packages() {{ printf 'packages %s\\n' "$*"; }}
 refresh_packages() {{ :; }}
 rpm() {{ printf 'rpm %s\\n' "$*"; return {status}; }}
+permctl() {{ printf 'permctl %s\\n' "$*"; return {status}; }}
 chmod() {{ exit 99; }}
 ''' + fragment
                     result = subprocess.run(['sh', '-eu', '-c', script], capture_output=True,
                                             text=True, timeout=5)
                     self.assertEqual(status, result.returncode, result.stderr)
                     lines = result.stdout.splitlines()
-                    self.assertIn(package, lines[0].split())
-                    self.assertEqual('rpm --setcaps ' + package, lines[1])
+                    self.assertTrue(packages.issubset(lines[0].split()), lines[0])
+                    self.assertEqual(command, lines[1])
                     self.assertEqual(2, len(lines))
 
     def test_pacman_setup_restores_package_declared_helper_capabilities(self):

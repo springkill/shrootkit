@@ -8019,8 +8019,10 @@ case "$family" in
         rpm --setcaps shadow-utils ;;
     zypper)
         refresh_packages
-        packages ca-certificates bash coreutils util-linux timezone glibc-locale glibc-i18ndata shadow iptables-backend-nft
-        rpm --setcaps shadow ;;
+        packages ca-certificates bash coreutils util-linux timezone glibc-locale glibc-i18ndata \
+            shadow shadow-pw-mgmt permctl iptables-backend-nft
+        # openSUSE defines these capabilities in its permissions profiles, not RPM file tags.
+        permctl --system --set /usr/bin/newuidmap /usr/bin/newgidmap ;;
     xbps)
         refresh_packages
         packages ca-certificates bash coreutils util-linux tzdata glibc-locales shadow iptables-nft ;;
