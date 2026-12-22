@@ -759,6 +759,35 @@ if os.environ.get("TEST_FAIL") == stage and "MAGICDESK_BUILD_PHASE=dependencies"
                 self.assertIn("-c 'exec /bin/sh /run/magicdesk-init-session'", openrc)
                 subprocess.run(['sh', '-n', str(service_path)], check=True, timeout=5)
 
+    def test_sysusers_diagnostics_do_not_wait_for_journald(self):
+        prepare = self.run_script('--print-init-prepare').stdout
+        start = prepare.index('rmdir /run/md-host-dev') + len('rmdir /run/md-host-dev')
+        fragment = prepare[start:prepare.index('# Recovery images', start)]
+        self.assertIn(fragment, self.run_script('--print-init-session').stdout)
+        root = self.directory / 'early-boot'
+        fragment = re.sub(r'/(?:usr/lib|lib|run)/systemd/system', lambda m: str(root) + m[0], fragment)
+        for location, console, expected in ((None, '/dev/pts/0', None),
+                                            ('lib', '/dev/pts/0', 'tty'),
+                                            ('usr/lib', '/dev/null', 'append:/run/systemd-sysusers.log')):
+            with self.subTest(location=location, console=console):
+                if location:
+                    unit = root / location / 'systemd/system/systemd-sysusers.service'
+                    unit.parent.mkdir(parents=True)
+                    unit.touch()
+                subprocess.run(['sh', '-eu', '-c', fragment], check=True, timeout=5,
+                               env={**os.environ, 'console': console})
+                path = root / 'run/systemd/system/systemd-sysusers.service.d'
+                if expected is None:
+                    self.assertFalse(path.exists())
+                    continue
+                drop_in, = path.iterdir()
+                config = configparser.ConfigParser()
+                config.read(drop_in)
+                self.assertEqual({'environment': 'SYSTEMD_LOG_TARGET=console', 'standarderror': expected},
+                                 dict(config['Service']))
+                unit.unlink()
+                drop_in.unlink()
+
     def test_init_prepares_recovery_configuration_before_loading_units(self):
         prepare = self.run_script('--print-init-prepare').stdout
         helper = self.run_script('--print-init-session').stdout
@@ -1094,9 +1123,9 @@ if os.environ.get("TEST_FAIL") == stage and "MAGICDESK_BUILD_PHASE=dependencies"
         selection = 'xbps-alternatives -s iptables-nft -g iptables'
         self.assertGreater(setup.index(selection), setup.index('packages $extras'))
 
-    def test_module_services_are_conditional_not_masked_in_containers(self):
+    def test_host_kernel_services_are_conditional_not_masked_in_containers(self):
         setup = self.run_script('--print-system-setup').stdout
-        start = setup.index('# Module loading belongs to the host')
+        start = setup.index('# Module loading and entropy accounting')
         end = setup.index('if [ -d /etc/runit ]', start)
         self.assertGreater(start, setup.index('packages $extras'))
         root = self.directory / 'systemd-root'
@@ -1110,7 +1139,7 @@ if os.environ.get("TEST_FAIL") == stage and "MAGICDESK_BUILD_PHASE=dependencies"
         self.assertFalse((root / 'etc').exists())
         (root / 'usr/lib/systemd/system').mkdir(parents=True)
         prepare()
-        for unit in ('systemd-modules-load.service', 'modprobe@.service'):
+        for unit in ('systemd-modules-load.service', 'modprobe@.service', 'haveged.service'):
             path = root / 'etc/systemd/system' / (unit + '.d')
             owned = path / '50-magicdesk-container.conf'
             self.assertEqual('[Unit]\nConditionVirtualization=!container\n', owned.read_text())

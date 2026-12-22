@@ -7654,6 +7654,18 @@ ln -s /proc/self/fd/1 /dev/stdout
 ln -s /proc/self/fd/2 /dev/stderr
 umount -l /run/md-host-dev
 rmdir /run/md-host-dev
+# sysusers runs before journald can drain its datagram socket. Keep early
+# diagnostics on the console, or in this boot's private /run without a TTY.
+if [ -f /usr/lib/systemd/system/systemd-sysusers.service ] || [ -f /lib/systemd/system/systemd-sysusers.service ]; then
+    sysusers_stderr=tty
+    if [ "$console" = /dev/null ]; then sysusers_stderr=append:/run/systemd-sysusers.log; fi
+    mkdir -p /run/systemd/system/systemd-sysusers.service.d
+    cat > /run/systemd/system/systemd-sysusers.service.d/50-shrootkit-log.conf <<EOF
+[Service]
+Environment=SYSTEMD_LOG_TARGET=console
+StandardError=$sysusers_stderr
+EOF
+fi
 # Recovery images with this initrd layout keep persistent /etc in /var.
 # Expose it before PID 1 loads units and generators, not at local-fs.target.
 if [ -f /usr/lib/initcpio/hooks/etc_overlay ] && ! mountpoint -q /etc; then
@@ -8284,10 +8296,10 @@ if [ -n "$extras" ]; then
     packages $extras
     set +f
 fi
-# Module loading belongs to the host, including when this rootfs is exported
-# to another container runtime. Keep the units usable for a native OS boot.
+# Module loading and entropy accounting belong to the host kernel. Keep
+# the units usable for a native OS boot, including after rootfs export.
 if [ -d /usr/lib/systemd/system ] || [ -d /lib/systemd/system ]; then
-    for unit in systemd-modules-load.service modprobe@.service; do
+    for unit in systemd-modules-load.service modprobe@.service haveged.service; do
         mkdir -p "/etc/systemd/system/$unit.d"
         printf '[Unit]\nConditionVirtualization=!container\n' > "/etc/systemd/system/$unit.d/50-magicdesk-container.conf"
     done
