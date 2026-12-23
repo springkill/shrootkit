@@ -1790,7 +1790,7 @@ packages ninja meson pkgconf
         payload = payload.replace('/etc/os-release', str(release))
         for original, name in (('/etc/profile.d', 'profiles'), ('/var/lib/magicdesk', 'state'),
                                ('/var/cache/magicdesk', 'cache'), ('/etc/magicdesk', 'config'),
-                               ('/etc/shroot', 'shroot'),
+                               ('/etc/shroot', 'shroot'), ('/var/lib/flatpak', 'flatpak'),
                                ('/etc/vulkan', 'vulkan'), ('/etc/glvnd', 'glvnd'),
                                ('/usr/local', 'local'), ('/usr/share/flatpak/triggers', 'triggers')):
             payload = payload.replace(original, str(root / name))
@@ -1822,7 +1822,7 @@ packages ninja meson pkgconf
                 selection.write_text('turnip\n')
                 package_log.write_text('')
                 result = subprocess.run(['sh', '-c', payload, 'graphics', 'software', '1', 'fixture'],
-                                        env=dict(self.environment, TEST_PROBE=outcome),
+                                        env=dict(self.environment, TEST_PROBE=outcome, XDG_DATA_HOME=str(root / 'user')),
                                         capture_output=True, text=True, timeout=5)
                 if outcome != 'pass':
                     self.assertNotEqual(0, result.returncode, result.stdout)
@@ -2897,8 +2897,13 @@ write_settings() { echo "$gpu" > "$settings"; }
         setup = self.run_script('--print-nixos-setup').stdout
         exported = setup.split("<<'NIXOS_GRAPHICS_RESET'\n", 1)[1].split('\nNIXOS_GRAPHICS_RESET\n', 1)[0]
         self.assertEqual(reset, exported)
+        turnip = setup.split("<<'NIXOS_TURNIP_ENV'\n", 1)[1].split('\nNIXOS_TURNIP_ENV\n', 1)[0]
+        self.assertIn(turnip, graphics)
+        self.assertIn('__GLX_VENDOR_LIBRARY_NAME', turnip)
         module = self.run_script('--print-nixos-module').stdout
         self.assertIn('builtins.readFile ./magicdesk-files/graphics-profile-reset.sh', module)
+        self.assertIn('builtins.readFile ./magicdesk-files/turnip-environment.sh', module)
+        self.assertIn('name = "lib/libGLX_shrootkit.so.0"; path = "${mesa}/lib/libGLX_mesa.so.0"', module)
         self.assertIn('export MAGICDESK_GRAPHICS_LIBRARY_PATH=${lib.makeLibraryPath', module)
         environment = dict(self.environment,
             MAGICDESK_GRAPHICS_LIBRARY_PATH='/old/glvnd:/old/vulkan:/old/mesa/lib',
@@ -3434,7 +3439,9 @@ write_settings() { echo "$gpu" > "$settings"; }
                 result = self.run_script("--yes", "--name", "debian", "--resume", "--gpu", gpu, "--jobs", jobs)
                 self.assertEqual(0, result.returncode, result.stderr)
                 payload = Path(str(self.payload) + ".gpu")
-                digest = hashlib.sha256(payload.read_bytes()).hexdigest()
+                build, marker, _ = payload.read_bytes().partition(b'publish_config /usr/local/bin/magicdesk-flatpak-gl ')
+                self.assertTrue(marker)
+                digest = hashlib.sha256(build).hexdigest()
                 stages = [c for c in self.calls() if '-s' in c and c[-3] == gpu]
                 self.assertEqual(2, len(stages))
                 for call in stages:
@@ -3444,6 +3451,24 @@ write_settings() { echo "$gpu" > "$settings"; }
                 self.assertIn("--fuzz=0", payload.read_text())
                 self.assertLess(payload.read_text().index("vulkaninfo --summary"),
                                 payload.read_text().index('mv -fT -- "$candidate" "$profile"'))
+
+    def test_mesa_fingerprint_separates_build_inputs_from_launch_policy(self):
+        def generate(source):
+            self.script.write_text(source)
+            self.log.unlink(missing_ok=True)
+            result = self.run_script('--yes', '--name', 'debian', '--resume', '--gpu', 'turnip')
+            self.assertEqual(result.returncode, 0, result.stderr)
+            digest = next(c[-1] for c in self.calls() if '-s' in c and c[-3] == 'turnip')
+            return digest, Path(str(self.payload) + '.gpu').read_text()
+
+        source = self.script.read_text()
+        digest, payload = generate(source)
+        changed, updated = generate(source.replace('__GLX_VENDOR_LIBRARY_NAME-shrootkit',
+                                                   '__GLX_VENDOR_LIBRARY_NAME-override'))
+        self.assertNotEqual(payload, updated)
+        self.assertEqual(digest, changed)
+        rebuilt, _ = generate(source.replace('-Dgallium-drivers=zink,softpipe', '-Dgallium-drivers=zink'))
+        self.assertNotEqual(digest, rebuilt)
 
     def test_all_distributions_share_gpu_patch_and_publishers(self):
         expected = self.run_script('--print-graphics-setup').stdout
@@ -3662,6 +3687,7 @@ write_settings() { echo "$gpu" > "$settings"; }
         # Keep profile activation tests confined to their temporary filesystem.
         (self.directory / 'etc-magicdesk').mkdir(exist_ok=True)
         return recipe.replace('/etc/shroot', str(self.directory / 'etc-shroot')) \
+            .replace('/usr/local/bin/magicdesk-flatpak-gl', str(self.directory / 'magicdesk-flatpak-gl')) \
             .replace('/etc/vulkan', str(self.directory / 'etc-vulkan')) \
             .replace('/etc/glvnd', str(self.directory / 'etc-glvnd')) \
             .replace('/etc/magicdesk/', str(self.directory / 'etc-magicdesk') + '/') \
@@ -3672,6 +3698,7 @@ write_settings() { echo "$gpu" > "$settings"; }
     def private_mesa_prefix(self):
         prefix = self.directory / 'mesa'
         (prefix / 'lib').mkdir(parents=True, exist_ok=True)
+        (prefix / 'lib/libGLX_mesa.so.0').touch()
         for relative, name in (('vulkan/icd.d/freedreno_icd.aarch64.json', 'libvulkan_freedreno.so'),
                                ('glvnd/egl_vendor.d/50_mesa.json', 'libEGL_mesa.so.0')):
             (prefix / 'lib' / name).touch()
@@ -3720,6 +3747,82 @@ write_settings() { echo "$gpu" > "$settings"; }
                     self.assertEqual("zink|zink|" + str(prefix / 'lib/gbm'), activated.stdout)
                 else:
                     self.assertEqual("previous profile\n", profile.read_text())
+
+    def test_glx_dispatch_is_profile_local_and_preserves_overrides(self):
+        recipe = self.profile_recipe()
+        prefix = self.private_mesa_prefix()
+        probe = self.directory / 'vulkaninfo'
+        probe.write_text('#!/bin/sh\necho driverID = DRIVER_ID_MESA_TURNIP\n')
+        probe.chmod(0o755)
+        active, software = self.directory / 'active.sh', self.directory / 'software.sh'
+        def activate(mode, profile):
+            return subprocess.run(['sh', '-eu', '-c', recipe], text=True, capture_output=True, timeout=5,
+                env=dict(self.environment, gpu=mode, profile=str(profile), work=str(self.directory),
+                         ID='debian', automatic='no', prefix=str(prefix)))
+        alias = prefix / 'lib/libGLX_shrootkit.so.0'
+        for mode, profile in [('turnip', active), ('software', software), ('turnip', active)]:
+            result = activate(mode, profile)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(os.readlink(alias), 'libGLX_mesa.so.0')
+        for custom in (None, 'other'):
+            env = dict(self.environment)
+            env.pop('__GLX_VENDOR_LIBRARY_NAME', None)
+            if custom:
+                env['__GLX_VENDOR_LIBRARY_NAME'] = custom
+            result = subprocess.run(['sh', '-eu', '-c',
+                '. "$1"; . "$1"; echo "$__GLX_VENDOR_LIBRARY_NAME"; . "$2"; '
+                'printenv __GLX_VENDOR_LIBRARY_NAME || echo absent', 'test', str(active), str(software)],
+                env=env, check=True, text=True, capture_output=True, timeout=5)
+            self.assertEqual(result.stdout.splitlines(), [custom or 'shrootkit', custom or 'absent'])
+        alias.unlink()
+        alias.symlink_to('foreign')
+        active.write_text('current')
+        self.assertNotEqual(activate('turnip', active).returncode, 0)
+        self.assertEqual(os.readlink(alias), 'foreign')
+        alias.unlink()
+        (prefix / 'lib/libGLX_mesa.so.0').unlink()
+        self.assertNotEqual(activate('turnip', active).returncode, 0)
+        self.assertEqual(active.read_text(), 'current')
+
+    def test_refresh_keeps_the_published_build_without_a_compiler(self):
+        payload = self.run_script('--print-graphics-setup', 'keep').stdout
+        root = self.directory / 'refresh'
+        for path in ('/var/lib/magicdesk', '/var/lib/flatpak', '/etc/magicdesk', '/etc/profile.d',
+                     '/usr/local/bin', '/opt/magicdesk/mesa'):
+            (root / path[1:]).mkdir(parents=True)
+            payload = payload.replace(path, str(root / path[1:]))
+        prefix = root / 'opt/magicdesk/mesa/26.2.3-existing'
+        profile = root / 'etc/profile.d/magicdesk-graphics.sh'
+        marker = root / 'etc/magicdesk/mesa-prefix'
+        def refresh(ok=True):
+            result = subprocess.run(['sh'], input=payload, capture_output=True, text=True, timeout=5,
+                                    env=dict(os.environ, XDG_DATA_HOME=str(root)))
+            self.assertEqual(ok, result.returncode == 0, result.stderr)
+        refresh()
+        self.assertFalse(profile.exists())
+        profile.write_text('previous\n')
+        marker.write_text(str(prefix) + '\n')
+        (prefix / 'lib').mkdir(parents=True)
+        library = prefix / 'lib/libGLX_mesa.so.0'
+        library.touch()
+        original = library.stat()
+        refresh(False)
+        self.assertEqual(profile.read_text(), 'previous\n')
+        (prefix / '.complete').write_text('old\n')
+        refresh()
+        self.assertIn(str(prefix), profile.read_text())
+        self.assertIn('__GLX_VENDOR_LIBRARY_NAME', profile.read_text())
+        published = profile.stat()
+        refresh()
+        self.assertEqual(published.st_ino, profile.stat().st_ino)
+        self.assertEqual(original.st_ino, library.stat().st_ino)
+        self.assertEqual((prefix / '.complete').read_text(), 'old\n')
+        marker.write_text(str(prefix) + '/../../other\n')
+        refresh(False)
+        self.assertEqual(published.st_ino, profile.stat().st_ino)
+        self.assertEqual(0, self.run_script('--yes', '--name', 'existing', '--resume', '--gpu', 'keep').returncode)
+        self.assertIn('turnip_profile', self.payload.read_text())
+        self.assertFalse(Path(str(self.payload) + '.gpu').exists())
 
     def test_musl_graphics_system_lookup_follows_profile(self):
         recipe = self.profile_recipe()
