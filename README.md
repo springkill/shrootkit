@@ -56,6 +56,12 @@ OpenGL applications use Zink over Vulkan. The profile selects its own GLX
 provider so a program that searches system libraries first still loads the
 matching Mesa driver. An explicit GLX vendor override takes precedence.
 
+On Wayland, Vulkan and Zink prefer DMA-BUF. If the compositor does not offer
+`linux-dmabuf` v3 or newer, they can present GPU-rendered frames through
+`wl_shm` instead. To rebuild an existing Turnip installation with a new
+Mesa patch, run `sh ~/shrootkit --name work --resume --gpu turnip` using
+your environment name and the updated installer.
+
 Use `--resume --gpu keep` to refresh the launch profile without changing the
 renderer. This reuses the installed private Mesa build. NixOS manages graphics
 through its system generations instead. Start a new session to pick up the
@@ -153,5 +159,11 @@ python3 -m unittest discover -s tests
 
 The tests exercise the installer and the scripts it runs inside the guest,
 without installing a distribution.
+
+For live Wayland presentation, run `sh tests/mesa_wayland.sh` inside a
+Turnip guest with its graphics profile active, Weston 14+, `wayland-info`
+and `vkcube` with Wayland support. It runs a Vulkan client inside a Zink
+desktop whose parent accepts only shared-memory buffers. No Android window
+or external monitor is needed.
 
 License: [GPL-3.0-only](LICENSE).

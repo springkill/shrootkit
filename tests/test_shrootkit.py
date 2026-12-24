@@ -3411,6 +3411,17 @@ write_settings() { echo "$gpu" > "$settings"; }
         self.assertNotIn('MDWSI', patch)
         self.assertNotIn('+   wsi_device->sw =', patch)
 
+    def test_wayland_presentation_uses_one_transport_per_display(self):
+        patch = self.run_script('--print-mesa-patch').stdout
+        header = '--- a/src/vulkan/wsi/wsi_common_wayland.c\n'
+        self.assertEqual(1, patch.count(header))
+        wayland = patch.split(header)[1].split('\n--- ', 1)[0]
+        self.assertIn('if (!display->wl_dmabuf && display->shm_name)', wayland)
+        self.assertIn('if (wsi_wl_surface->display->wl_shm)', wayland)
+        self.assertIn('return display->wl_dmabuf && wsi_device_supports_explicit_sync', wayland)
+        self.assertIn('chain->buffer_type != WSI_WL_BUFFER_NATIVE && !wsi_chain->wsi->sw', wayland)
+        self.assertLess(wayland.index('WaitForFences('), wayland.index('memcpy(image->shm_ptr'))
+
     @unittest.skipUnless(shutil.which('cc') and shutil.which('pkg-config'), 'Host C toolchain required')
     def test_mesa_completion_contract_and_native_fast_path(self):
         available = subprocess.run(['pkg-config', '--exists', 'libdrm'], check=False)

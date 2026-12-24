@@ -1024,6 +1024,172 @@ Explicit worker counts and normal parallel scheduling are retained after startup
     return &ws->base;
  }
 
+--- a/src/vulkan/wsi/wsi_common_wayland.c
++++ b/src/vulkan/wsi/wsi_common_wayland.c
+@@ -107,6 +107,7 @@
+    struct wl_event_queue *queue;
+    struct wl_fixes *wl_fixes;
+
++   uint32_t shm_name;
+    struct wl_shm *wl_shm;
+    struct zwp_linux_dmabuf_v1 *wl_dmabuf;
+    struct zwp_linux_dmabuf_feedback_v1 *wl_dmabuf_feedback;
+@@ -260,7 +261,7 @@
+ static bool
+ wsi_wl_use_explicit_sync(struct wsi_wl_display *display, struct wsi_device *device)
+ {
+-   return wsi_device_supports_explicit_sync(device) &&
++   return display->wl_dmabuf && wsi_device_supports_explicit_sync(device) &&
+           display->wl_syncobj != NULL;
+ }
+
+@@ -1503,12 +1504,9 @@
+ {
+    struct wsi_wl_display *display = data;
+
+-   if (display->sw) {
+-      if (strcmp(interface, wl_shm_interface.name) == 0) {
+-         display->wl_shm = wl_registry_bind(registry, name, &wl_shm_interface, 1);
+-         wl_shm_add_listener(display->wl_shm, &shm_listener, display);
+-      }
+-   } else {
++   if (strcmp(interface, wl_shm_interface.name) == 0) {
++      display->shm_name = name;
++   } else if (!display->sw && !display->wl_shm) {
+       if (strcmp(interface, zwp_linux_dmabuf_v1_interface.name) == 0 && version >= 3) {
+          display->wl_dmabuf =
+             wl_registry_bind(registry, name, &zwp_linux_dmabuf_v1_interface,
+@@ -1564,9 +1562,11 @@
+ registry_handle_global_remove(void *data, struct wl_registry *registry,
+                               uint32_t name)
+ {
+-#ifdef WL_FIXES_ACK_GLOBAL_REMOVE
+    struct wsi_wl_display *display = data;
++   if (display->shm_name == name)
++      display->shm_name = 0;
+
++#ifdef WL_FIXES_ACK_GLOBAL_REMOVE
+    if (display->wl_fixes && wl_fixes_get_version(display->wl_fixes) >= WL_FIXES_ACK_GLOBAL_REMOVE_SINCE_VERSION) {
+       wl_fixes_ack_global_remove(display->wl_fixes, registry, name);
+    }
+@@ -1661,6 +1661,14 @@
+
+    /* Round-trip to get wl_shm and zwp_linux_dmabuf_v1 globals */
+    wl_display_roundtrip_queue(display->wl_display, display->queue);
++   /* Select one format source regardless of global order. The existing
++    * formats round-trip also delivers the deferred wl_shm events. */
++   if (!display->wl_dmabuf && display->shm_name) {
++      display->wl_shm = wl_registry_bind(registry, display->shm_name,
++                                         &wl_shm_interface, 1);
++      if (display->wl_shm)
++         wl_shm_add_listener(display->wl_shm, &shm_listener, display);
++   }
+    if (!display->wl_dmabuf && !display->wl_shm) {
+       result = VK_ERROR_SURFACE_LOST_KHR;
+       goto fail_registry;
+@@ -3378,6 +3386,15 @@
+    struct wsi_wl_surface *wsi_wl_surface = chain->wsi_wl_surface;
+    bool mode_fifo = chain->base.present_mode == VK_PRESENT_MODE_FIFO_KHR;
+
++   /* wl_shm carries no GPU fence. Software devices already wait in common WSI. */
++   if (chain->buffer_type != WSI_WL_BUFFER_NATIVE && !wsi_chain->wsi->sw) {
++      VkResult result = wsi_chain->wsi->WaitForFences(wsi_chain->device, 1,
++                                                      &wsi_chain->fences[image_index],
++                                                      true, UINT64_MAX);
++      if (result != VK_SUCCESS)
++         return result;
++   }
++
+    if (chain->buffer_type == WSI_WL_BUFFER_SHM_MEMCPY) {
+       struct wsi_wl_image *image = &chain->images[image_index];
+       memcpy(image->shm_ptr, image->base.cpu_map,
+@@ -3641,20 +3658,25 @@
+          wsi_wl_alloc_image_shm(&image->base, image->base.row_pitches[0] *
+                                               chain->extent.height);
+       }
+-      assert(image->shm_ptr != NULL);
++      if (!image->shm_ptr)
++         goto fail_image;
+
+       /* Share it in a wl_buffer */
+       struct wl_shm_pool *pool = wl_shm_create_pool(display->wl_shm,
+                                                     image->shm_fd,
+                                                     image->shm_size);
++      if (!pool)
++         goto fail_image;
+       wl_proxy_set_queue((struct wl_proxy *)pool, display->queue);
+       struct wl_buffer *buffer =
+          wl_shm_pool_create_buffer(pool, 0, chain->extent.width,
+                                    chain->extent.height,
+                                    image->base.row_pitches[0],
+                                    chain->shm_format);
+-      loader_wayland_wrap_buffer(&image->wayland_buffer, buffer);
+       wl_shm_pool_destroy(pool);
++      if (!buffer)
++         goto fail_image;
++      loader_wayland_wrap_buffer(&image->wayland_buffer, buffer);
+       break;
+    }
+
+@@ -3694,6 +3716,8 @@
+                                                  chain->drm_format,
+                                                  0);
+       zwp_linux_buffer_params_v1_destroy(params);
++      if (!buffer)
++         goto fail_image;
+       loader_wayland_wrap_buffer(&image->wayland_buffer, buffer);
+
+       if (chain->base.image_info.explicit_sync) {
+@@ -3713,9 +3737,6 @@
+       UNREACHABLE("Invalid buffer type");
+    }
+
+-   if (!image->wayland_buffer.buffer)
+-      goto fail_image;
+-
+    /* No need to listen for release if we are explicit sync. */
+    if (!chain->base.image_info.explicit_sync)
+       wl_buffer_add_listener(image->wayland_buffer.buffer, &buffer_listener, image);
+@@ -3723,11 +3744,9 @@
+    return VK_SUCCESS;
+
+ fail_image:
+-   for (uint32_t i = 0; i < WSI_ES_COUNT; i++) {
+-      if (image->wl_syncobj_timeline[i])
+-         wp_linux_drm_syncobj_timeline_v1_destroy(image->wl_syncobj_timeline[i]);
+-   }
+-   wsi_destroy_image(&chain->base, &image->base);
++   /* The caller frees published buffers, timelines and any SHM allocation. */
++   if (!image->wayland_buffer.buffer)
++      wsi_destroy_image(&chain->base, &image->base);
+
+    return VK_ERROR_OUT_OF_HOST_MEMORY;
+ }
+@@ -3743,10 +3762,10 @@
+       if (chain->images[i].wayland_buffer.buffer) {
+          loader_wayland_buffer_destroy(&chain->images[i].wayland_buffer);
+          wsi_destroy_image(&chain->base, &chain->images[i].base);
+-         if (chain->images[i].shm_size) {
+-            close(chain->images[i].shm_fd);
+-            munmap(chain->images[i].shm_ptr, chain->images[i].shm_size);
+-         }
++      }
++      if (chain->images[i].shm_size) {
++         close(chain->images[i].shm_fd);
++         munmap(chain->images[i].shm_ptr, chain->images[i].shm_size);
+       }
+    }
+ }
+@@ -3943,7 +3962,7 @@
+    struct wsi_drm_image_params drm_image_params;
+    uint32_t num_drm_modifiers = 0;
+    const uint64_t *drm_modifiers = NULL;
+-   if (wsi_device->sw) {
++   if (wsi_wl_surface->display->wl_shm) {
+       cpu_image_params = (struct wsi_cpu_image_params) {
+          .base.image_type = WSI_IMAGE_TYPE_CPU,
+       };
+
 --- a/src/vulkan/wsi/wsi_common_x11.c
 +++ b/src/vulkan/wsi/wsi_common_x11.c
 @@ -407,18 +407,6 @@
