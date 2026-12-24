@@ -16,7 +16,7 @@ class SnapGPUTest(unittest.TestCase):
     generation = '2404'
 
     def setUp(self):
-        source = SCRIPT.read_text().split("cat <<'SNAP_GPU_PY'\n", 1)[1].split('\nSNAP_GPU_PY', 1)[0]
+        source = subprocess.check_output(['sh', str(SCRIPT), '--print-snap-gpu-helper'], text=True, timeout=5)
         self.helper = types.ModuleType('snap_gpu')
         exec(compile(source, str(SCRIPT), 'exec'), self.helper.__dict__)
         self.gpu = self.helper.PROVIDERS['mesa-' + self.generation]
@@ -25,6 +25,7 @@ class SnapGPUTest(unittest.TestCase):
         self.directory = Path(temp.name)
         self.prefix = self.directory / 'mesa'
         (self.prefix / 'lib').mkdir(parents=True)
+        (self.prefix / 'lib/libGLX_mesa.so.0').touch()
         (self.prefix / '.complete').write_text('recipe-one\n')
         for path, name in [('vulkan/icd.d/freedreno_icd.aarch64.json', 'libvulkan_freedreno.so'),
                            ('glvnd/egl_vendor.d/50_mesa.json', 'libEGL_mesa.so.0')]:
@@ -35,6 +36,9 @@ class SnapGPUTest(unittest.TestCase):
         self.root = self.directory / 'bundle'
         self.root.mkdir()
         self.helper.CACHE = self.directory / 'cache'
+        self.helper.SNAPS = self.directory / 'snap'
+        self.helper.PROBE = self.directory / 'probe'
+        self.helper.PROBE.touch()
 
     def test_bundle_exports_only_kernel_content_not_an_app_or_full_provider(self):
         self.helper.stage_bundle(self.gpu, self.prefix, self.root, '123456')
@@ -164,7 +168,8 @@ class SnapGPUTest(unittest.TestCase):
         self.assertIn('/mdgl/lib/libEGL_mesa.so.0', run.call_args.kwargs['env']['MD_MESA_PROBE_LIBRARIES'])
 
     def test_failed_abi_probe_never_publishes_image(self):
-        with patch.object(self.helper, 'verify_runtime', side_effect=ValueError('ABI mismatch')):
+        with patch.object(self.helper.shutil, 'which', return_value='/bin/tool'), \
+                patch.object(self.helper, 'verify_runtime', side_effect=ValueError('ABI mismatch')):
             with self.assertRaisesRegex(ValueError, 'ABI mismatch'):
                 self.helper.prepare(self.gpu, self.prefix, Path('/base/1'), Path('/provider/1'), 2)
         self.assertEqual(list(self.helper.CACHE.iterdir()), [])
@@ -172,7 +177,8 @@ class SnapGPUTest(unittest.TestCase):
     def test_cached_identity_and_new_base_revision(self):
         def pack(argv, **kwargs):
             Path(argv[2]).write_bytes(b'squashfs')
-        with patch.object(self.helper, 'verify_runtime') as verify, patch.object(self.helper, 'run', side_effect=pack):
+        with patch.object(self.helper.shutil, 'which', return_value='/bin/tool'), \
+                patch.object(self.helper, 'verify_runtime') as verify, patch.object(self.helper, 'run', side_effect=pack):
             first, identity = self.helper.prepare(self.gpu, self.prefix, Path('/base/1'), Path('/provider/1'), 2)
             self.assertEqual((first, identity), self.helper.prepare(self.gpu, self.prefix, Path('/base/1'), Path('/provider/1'), 4))
             self.assertEqual(verify.call_count, 1)
@@ -181,18 +187,51 @@ class SnapGPUTest(unittest.TestCase):
             self.assertTrue(first.is_file() and second.is_file())
             self.assertEqual(verify.call_count, 2)
 
+    def test_cached_and_installed_content_do_not_require_build_tools(self):
+        base = self.helper.SNAPS / self.gpu.base / 'current'
+        provider = self.helper.SNAPS / self.gpu.provider / 'current'
+        base.mkdir(parents=True)
+        (provider / 'bin').mkdir(parents=True)
+        (provider / 'bin' / self.gpu.wrapper).write_text(self.gpu.mangler)
+        args = ['magicdesk-snap-gpu', '--prefix', str(self.prefix), '--provider', self.gpu.provider]
+        with patch.object(self.helper.os, 'geteuid', return_value=0), \
+                patch.object(self.helper, 'verify_runtime'), \
+                patch.object(self.helper.shutil, 'which', return_value='/bin/tool') as which, \
+                patch.object(self.helper, 'check_connections'), \
+                patch.object(self.helper, 'publish_component') as publish, \
+                patch.object(self.helper, 'run') as run:
+            run.side_effect = lambda argv: Path(argv[2]).write_bytes(b'squashfs')
+            image, identity = self.helper.prepare(self.gpu, self.prefix, base, provider, 1)
+            self.helper.PROBE.unlink()
+            run.reset_mock()
+            run.side_effect = None
+            which.side_effect = lambda name: '/bin/snap' if name == 'snap' else None
+            with patch.object(self.helper.sys, 'argv', args + ['--build-only']):
+                self.helper.main()
+            run.assert_not_called()
+            installed = self.helper.SNAPS / self.gpu.bundle / 'current'
+            installed.mkdir(parents=True)
+            (installed / self.gpu.sentinel).write_text(identity)
+            image.unlink()
+            with patch.object(self.helper.sys, 'argv', args):
+                self.helper.main()
+            self.assertEqual([c.args[0][1] for c in run.call_args_list], ['connect'])
+            publish.assert_called_once_with(self.gpu, provider, identity)
+
     def test_mangler_relocates_host_overrides_without_disabling_sandbox(self):
         self.helper.stage_bundle(self.gpu, self.prefix, self.root, '123')
         script = (self.root / self.gpu.mangler).read_text()
         component = '/snap/consumer/123/' + self.gpu.interface + '-2'
         env = dict(os.environ, COMPONENT_PATH=component,
                    LD_LIBRARY_PATH='/host/lib', VK_DRIVER_FILES='/host/icd.json')
+        env.pop('__GLX_VENDOR_LIBRARY_NAME', None)
         result = subprocess.run(['sh', '-ec',
-            '. "$1"; printf "%s\\n" "$LD_LIBRARY_PATH" "$VK_DRIVER_FILES" "$LIBGL_DRIVERS_PATH"',
+            '. "$1"; printf "%s\\n" "$LD_LIBRARY_PATH" "$VK_DRIVER_FILES" "$LIBGL_DRIVERS_PATH" "$__GLX_VENDOR_LIBRARY_NAME"',
             'consumer', str(self.root / self.gpu.mangler)], env=env, text=True,
             capture_output=True, timeout=5, check=True)
         self.assertEqual(result.stdout.splitlines(), [component + '/lib:/host/lib',
-            component + '/share/vulkan/icd.d/freedreno_icd.aarch64.json', component + '/lib/dri'])
+            component + '/share/vulkan/icd.d/freedreno_icd.aarch64.json', component + '/lib/dri', 'shrootkit'])
+        self.assertEqual(os.readlink(self.root / 'lib/libGLX_shrootkit.so.0'), 'libGLX_mesa.so.0')
         self.assertNotIn('MOZ_', script)
         self.assertNotIn('sandbox', script)
 

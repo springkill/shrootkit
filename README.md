@@ -49,6 +49,42 @@ for the current console.
 For package, DNS, account and graphics options, run `sh ~/shrootkit --help`.
 For display and audio in MagicDesk, see [Linux in MagicDesk](https://github.com/mekhontsev/magicdesk/blob/develop/docs/shroot.md).
 
+## Graphics profiles
+
+On supported Adreno devices, `--gpu turnip` builds a private Mesa stack.
+OpenGL applications use Zink over Vulkan. The profile selects its own GLX
+provider so a program that searches system libraries first still loads the
+matching Mesa driver. An explicit GLX vendor override takes precedence.
+
+On Wayland, Vulkan and Zink prefer DMA-BUF. If the compositor does not offer
+`linux-dmabuf` v3 or newer, they can present GPU-rendered frames through
+`wl_shm` instead. To rebuild an existing Turnip installation with a new
+Mesa patch, run `sh ~/shrootkit --name work --resume --gpu turnip` using
+your environment name and the updated installer.
+
+Use `--resume --gpu keep` to refresh the launch profile without changing the
+renderer. This reuses the installed private Mesa build. NixOS manages graphics
+through its system generations instead. Start a new session to pick up the
+profile; running applications keep their loaded libraries.
+
+### Flatpak and Snap
+
+Inside the guest, `magicdesk-flatpak-gl` prepares the local Flatpak GL extension.
+It keeps a working driver, checking it again when a runtime changes. If a new
+driver is needed, it tries the selected Mesa build and then completed SDK builds
+of the same recipe. All runtimes sharing the extension must load the driver.
+Reusing a verified build does not require its compiler, SDK or source tree.
+
+Only `magicdesk-flatpak-gl --build-sdk` can compile a separate driver, using
+the retained sources and a matching installed Flatpak SDK. Run it as the
+owner of the Flatpak installation. Desktop startup and Flatpak triggers never
+compile Mesa or install an SDK.
+
+For Snap, run `magicdesk-snap-gpu` as guest root with snapd running. It reuses
+matching installed or cached content. Creating a new package requires
+Bubblewrap and squashfs-tools. Use `--build-only` to prepare the package
+without installing it or changing connections.
+
 ## Boot system services
 
 A normal `shroot login` starts a shell, not the distribution's services.
@@ -78,6 +114,12 @@ the pointer again. MagicDesk's Plasma sessions turn off KWin's edge barrier, so
 the pointer and a dragged window cross between outputs without stopping; a
 system or user `kwinrc` setting still takes precedence. Other compositors and KWin builds open one window. Run **Continue
 setup** (`--resume`) to rebuild the compositor of an existing installation.
+
+On systemd, early `systemd-sysusers` diagnostics go to the console or, for
+a session without a terminal, to `/run/systemd-sysusers.log` until shutdown.
+Loading kernel modules and crediting the kernel entropy pool belong to the
+host. Their services, including `haveged`, are skipped in containers, not
+disabled for a native boot.
 
 ## Installer front ends
 
@@ -117,5 +159,11 @@ python3 -m unittest discover -s tests
 
 The tests exercise the installer and the scripts it runs inside the guest,
 without installing a distribution.
+
+For live Wayland presentation, run `sh tests/mesa_wayland.sh` inside a
+Turnip guest with its graphics profile active, Weston 14+, `wayland-info`
+and `vkcube` with Wayland support. It runs a Vulkan client inside a Zink
+desktop whose parent accepts only shared-memory buffers. No Android window
+or external monitor is needed.
 
 License: [GPL-3.0-only](LICENSE).

@@ -3,6 +3,7 @@ import configparser
 import json
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import tempfile
 import types
@@ -151,6 +152,7 @@ class FlatpakGLTest(unittest.TestCase):
         unset = data['Context']['unset-environment'].split(';')
         self.assertIn('OTHER', unset)
         self.assertIn('__EGL_VENDOR_LIBRARY_FILENAMES', unset)
+        self.assertIn('__GLX_VENDOR_LIBRARY_NAME', unset)
         self.assertIn('GBM_BACKENDS_PATH', unset)
         self.assertNotIn('VK_DRIVER_FILES', unset)
         self.assertEqual(path.stat().st_mode & 0o777, 0o600)
@@ -164,6 +166,26 @@ class FlatpakGLTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.helper.prepare(self.base, self.prefix)
         self.assertFalse((self.base / 'overrides/global').exists())
+
+    def test_profile_refresh_only_updates_owned_runtime_environment(self):
+        self.runtime()
+        path = self.base / 'overrides/global'
+        self.helper.prepare(self.base, self.prefix, environment_only=True)
+        self.assertFalse(path.exists())
+        self.assertFalse(self.link.exists())
+        self.verify.assert_not_called()
+        self.helper.prepare(self.base, self.prefix)
+        inode = self.link.stat().st_ino
+        path.write_text('[Context]\nunset-environment=OTHER;\n')
+        self.runtime(commit='different-runtime')
+        self.helper.prepare(self.base, self.prefix, environment_only=True)
+        self.assertIn('__GLX_VENDOR_LIBRARY_NAME;', path.read_text())
+        self.verify.assert_called_once()
+        self.assertEqual(self.link.stat().st_ino, inode)
+        (self.link / '.magicdesk-gl').unlink()
+        path.unlink()
+        self.helper.prepare(self.base, self.prefix, environment_only=True)
+        self.assertFalse(path.exists())
 
     def test_admission_loads_gbm_backend_as_well_as_top_level_libraries(self):
         runtime = self.runtime()
@@ -228,6 +250,8 @@ class FlatpakGLTest(unittest.TestCase):
                     if p.is_dir() and p.stat().st_ino == old]
         self.assertEqual(len(retained), 1)
         self.assertEqual((retained[0] / 'lib/libgallium.so').read_bytes(), b'library')
+        self.assertTrue(self.link.is_dir())
+        self.assertNotEqual(self.link.stat().st_ino, old)
 
     def test_new_runtime_commit_requires_admission_again(self):
         self.runtime()
@@ -245,11 +269,18 @@ class FlatpakGLTest(unittest.TestCase):
         self.helper.prepare(self.base, self.prefix)
         self.assertEqual(self.verify.call_count, 2)
 
+    def sdk_fixture(self):
+        built = self.root / 'sdk'
+        shutil.copytree(self.prefix, built)
+        (built / '.complete').write_text('sdk-one\n')
+        return built
+
     def test_driver_abi_failure_uses_sdk_and_rechecks_every_runtime(self):
         self.runtime()
         self.runtime('org.kde.Platform')
+        built = self.sdk_fixture()
         self.verify.side_effect = [self.helper.MesaABIError('GLIBC version'), None, None]
-        with patch.object(self.helper, 'sdk_build', return_value=self.prefix) as build:
+        with patch.object(self.helper, 'sdk_build', return_value=built) as build:
             self.helper.prepare(self.base, self.prefix, build_sdk=True)
         build.assert_called_once()
         self.assertEqual(self.verify.call_count, 3)
@@ -277,7 +308,7 @@ class FlatpakGLTest(unittest.TestCase):
                                  (['--build-sdk'] if explicit else []) + [str(self.base)]), \
                     patch.object(self.helper, 'prepare') as prepare:
                 self.helper.main()
-                prepare.assert_called_once_with(self.base, self.prefix, build_sdk=explicit)
+                prepare.assert_called_once_with(self.base, self.prefix, build_sdk=explicit, environment_only=False)
 
     def test_sandbox_failure_never_requests_an_sdk_build(self):
         self.runtime()
@@ -290,10 +321,12 @@ class FlatpakGLTest(unittest.TestCase):
 
     def test_failed_sdk_admission_does_not_publish(self):
         self.runtime()
+        built = self.sdk_fixture()
         self.verify.side_effect = self.helper.MesaABIError('still incompatible')
-        with patch.object(self.helper, 'sdk_build', return_value=self.prefix):
+        with patch.object(self.helper, 'sdk_build', return_value=built):
             with self.assertRaisesRegex(ValueError, 'still incompatible'):
                 self.helper.prepare(self.base, self.prefix, build_sdk=True)
+        self.assertEqual(self.verify.call_count, 2)
         self.assertFalse(self.link.exists())
         self.assertEqual(list((self.base / '.magicdesk-gl').glob('.prepare-*')), [])
 
@@ -346,9 +379,10 @@ class FlatpakGLTest(unittest.TestCase):
         run.assert_not_called()
 
     def sdk_runner(self, fail_build=False):
-        sdk = self.root / 'deployment'
-        sdk.mkdir()
+        sdk = self.base / 'runtime/org.freedesktop.Sdk/aarch64/25.08/deployment'
+        sdk.mkdir(parents=True)
         (sdk / 'metadata').touch()
+        (sdk.parent / 'active').symlink_to(sdk.name)
         module = self.root / 'portable-module'
         module.mkdir()
         (module / '__init__.py').write_text('# portable module\n')
@@ -373,10 +407,132 @@ class FlatpakGLTest(unittest.TestCase):
                 raise subprocess.CalledProcessError(1, command)
             elif 'install' in command:
                 stage = Path(command[command.index('--destdir') + 1])
-                (stage / str(outputs[-1]).lstrip('/')).mkdir(parents=True)
+                output = stage / str(outputs[-1]).lstrip('/')
+                shutil.copytree(self.prefix, output)
+                (output / 'lib/libgallium.so').write_bytes(b'sdk')
             return subprocess.CompletedProcess(command, 0, '', '')
 
         return run, types.SimpleNamespace(__file__=str(module / '__init__.py'))
+
+    def built_driver(self):
+        metadata = self.sdk_config()
+        runner, module = self.sdk_runner()
+        (self.base / '.magicdesk-gl').mkdir()
+        with patch.dict(os.environ, XDG_DATA_HOME=str(self.root)), \
+                patch.object(self.helper.importlib, 'import_module', return_value=module), \
+                patch.object(self.helper.subprocess, 'run', side_effect=runner):
+            return self.helper.sdk_build(self.base, self.prefix, metadata, self.base / '.magicdesk-gl')
+
+    def require_sdk(self, metadata, directory):
+        if (directory / 'lib/libgallium.so').read_bytes() != b'sdk':
+            raise self.helper.MesaABIError('missing host symbol')
+
+    def test_automatic_publication_from_completed_sdk_without_build_inputs(self):
+        built = self.built_driver()
+        shutil.rmtree(self.root / 'source')
+        shutil.rmtree(self.base / 'runtime/org.freedesktop.Sdk')
+        self.verify.side_effect = self.require_sdk
+        with patch.object(self.helper.subprocess, 'run') as command, \
+                patch.object(self.helper, 'stage_bundle', wraps=self.helper.stage_bundle) as stage:
+            self.helper.prepare(self.base, self.prefix)
+            self.helper.prepare(self.base, self.prefix)
+            command.assert_not_called()
+            self.assertEqual(stage.call_count, 1)
+            self.assertEqual(stage.call_args.args[0], built)
+        self.assertEqual(self.verify.call_count, 2)
+        self.assertEqual((self.link / 'lib/libgallium.so').read_bytes(), b'sdk')
+        self.assertEqual(json.loads((self.link / '.magicdesk-build').read_text())['prefix'], str(built))
+
+    def test_existing_sdk_output_requires_matching_recipe_and_deployment(self):
+        built = self.built_driver()
+        # A completed build without saved provenance is identifiable by its
+        # exact recipe and deployed SDK, not by its directory name alone.
+        (built.parent / 'sdk.json').unlink(missing_ok=True)
+        shutil.rmtree(self.root / 'source')
+        self.verify.side_effect = self.require_sdk
+        with patch.object(self.helper.subprocess, 'run') as command:
+            self.helper.prepare(self.base, self.prefix)
+            command.assert_not_called()
+        self.assertEqual((self.link / 'lib/libgallium.so').read_bytes(), b'sdk')
+        self.helper.prepare(self.base, None)
+        shutil.rmtree(self.base / 'runtime/org.freedesktop.Sdk')
+        self.helper.prepare(self.base, self.prefix)
+        self.assertTrue(self.link.is_dir())
+        (self.prefix / '.complete').write_text('other-recipe\n')
+        with self.assertRaisesRegex(ValueError, 'missing host symbol'):
+            self.helper.prepare(self.base, self.prefix)
+        self.assertFalse(self.link.exists())
+
+    def test_sdk_cache_is_not_authority_to_skip_admission(self):
+        built = self.built_driver()
+        self.runtime('org.kde.Platform')
+        def incompatible(metadata, directory):
+            self.require_sdk(metadata, directory)
+            if 'org.kde.Platform' in metadata.parts:
+                raise self.helper.MesaABIError('second runtime rejects SDK')
+        self.verify.side_effect = incompatible
+        with patch.object(self.helper, 'sdk_build') as build:
+            with self.assertRaisesRegex(ValueError, 'second runtime rejects SDK'):
+                self.helper.prepare(self.base, self.prefix)
+            build.assert_not_called()
+        self.assertFalse(self.link.exists())
+        (built / '.complete').unlink()
+        self.verify.reset_mock()
+        with self.assertRaisesRegex(ValueError, 'missing host symbol'):
+            self.helper.prepare(self.base, self.prefix)
+        self.verify.assert_called_once()
+
+    def test_unrelated_damaged_sdk_record_does_not_hide_a_proven_build(self):
+        self.built_driver()
+        shutil.rmtree(self.base / 'runtime/org.freedesktop.Sdk')
+        other = self.base / '.magicdesk-gl' / ('sdk-' + '0' * 64)
+        (other / 'prefix').mkdir(parents=True)
+        (other / 'prefix/.complete').write_text('0' * 64)
+        (other / 'sdk.json').write_text('{')
+        self.verify.side_effect = self.require_sdk
+        self.helper.prepare(self.base, self.prefix)
+        self.assertEqual(self.verify.call_count, 2)
+        self.assertTrue((other / 'sdk.json').exists())
+
+    def test_opt_in_does_not_rebuild_a_rejected_matching_sdk(self):
+        self.built_driver()
+        self.verify.side_effect = self.helper.MesaABIError('runtime cannot load either build')
+        with patch.object(self.helper, 'sdk_build') as build:
+            with self.assertRaisesRegex(ValueError, 'runtime cannot load either build'):
+                self.helper.prepare(self.base, self.prefix, build_sdk=True)
+            build.assert_not_called()
+        self.assertEqual(self.verify.call_count, 2)
+        self.assertFalse(self.link.exists())
+
+    def test_explicit_build_uses_an_untried_sdk_for_a_shared_branch(self):
+        self.built_driver()
+        metadata = self.runtime('org.kde.Platform') / 'metadata'
+        metadata.write_text(metadata.read_text().replace('[Runtime]\n',
+            '[Runtime]\nruntime=org.kde.Platform/aarch64/25.08\nsdk=org.kde.Sdk/aarch64/25.08\n'))
+        sdk = self.base / 'runtime/org.kde.Sdk/aarch64/25.08/active'
+        sdk.mkdir(parents=True)
+        (sdk / 'metadata').touch()
+        built = self.sdk_fixture()
+        self.verify.side_effect = [self.helper.MesaABIError('host'),
+                                   self.helper.MesaABIError('first SDK'), None, None]
+        with patch.object(self.helper, 'sdk_build', return_value=built) as build:
+            self.helper.prepare(self.base, self.prefix, build_sdk=True)
+        build.assert_called_once_with(self.base, self.prefix, metadata, self.base / '.magicdesk-gl')
+        self.assertEqual(self.verify.call_count, 4)
+        self.assertEqual([call.args[1] for call in self.verify.call_args_list[-2:]], [built, built])
+
+    def test_runtime_change_does_not_reprobe_the_rejected_publication(self):
+        self.built_driver()
+        self.helper.prepare(self.base, self.prefix)
+        self.runtime(commit='new')
+        self.verify.reset_mock()
+        self.verify.side_effect = self.require_sdk
+        self.helper.prepare(self.base, self.prefix)
+        self.assertEqual(self.verify.call_count, 2)
+        self.assertEqual((self.link / 'lib/libgallium.so').read_bytes(), b'sdk')
+        self.runtime(commit='another')
+        self.helper.prepare(self.base, self.prefix)
+        self.assertEqual(self.verify.call_count, 3)
 
     def test_sdk_build_uses_recipe_options_and_caches_independently_of_job_count(self):
         metadata = self.sdk_config()
@@ -450,10 +606,18 @@ class FlatpakGLTest(unittest.TestCase):
             self.helper.prepare(self.base, self.prefix)
 
     def test_installer_and_desktop_use_the_same_helper(self):
-        script = SCRIPT.read_text()
-        self.assertIn('exec /usr/local/bin/magicdesk-flatpak-gl "$1"', script)
-        self.assertIn('magicdesk-flatpak-gl || echo', script)
-        self.assertNotIn('FLATPAK_GL_DRIVERS=host', script)
+        for args in (('--print-graphics-setup',), ('--print-graphics-setup', 'keep'),
+                     ('--print-desktop-session',)):
+            with self.subTest(args=args):
+                script = subprocess.check_output(['sh', SCRIPT, *args], text=True, timeout=5)
+                if args == ('--print-graphics-setup',):
+                    self.assertIn('exec /usr/local/bin/magicdesk-flatpak-gl "$1"', script)
+                if args == ('--print-desktop-session',):
+                    self.assertIn('magicdesk-flatpak-gl || echo', script)
+                else:
+                    self.assertIn('magicdesk-flatpak-gl "$@" || echo', script)
+                    self.assertEqual('keep' in args, 'refresh_flatpak --environment-only' in script)
+                self.assertNotIn('FLATPAK_GL_DRIVERS=host', script)
 
 
 if __name__ == '__main__':

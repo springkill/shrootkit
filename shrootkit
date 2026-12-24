@@ -23,7 +23,7 @@ defaults to automatic Turnip detection and a Wayland Plasma desktop.
                 weston: Wayland desktop; plasma: packaged X11 and/or nested Wayland;
                 gnome: experimental nested shell
   --protocol P  x11, wayland, both (default); installer application entries
-  --gpu keep    Retain the graphics profile (default)
+  --gpu keep    Retain the renderer; refresh its launch profile on resume (default)
   --gpu auto    Try Turnip when KGSL is accessible, otherwise use software
   --gpu software  Use the distribution's software renderer
   --gpu turnip  Build private Mesa/Zink/Turnip for a supported Adreno KGSL GPU
@@ -51,7 +51,7 @@ defaults to automatic Turnip detection and a Wayland Plasma desktop.
   --print-system-setup  Print the guest setup script without running it
   --print-nixos-setup [RELEASE]  Print the NixOS setup script without running it
   --print-nixos-module  Print the generated NixOS module
-  --print-graphics-setup  Print the guest graphics setup script without running it
+  --print-graphics-setup [keep]  Print the guest graphics setup or profile refresh
   --print-weston-setup  Print the guest Weston compatibility recipe
   --print-mesa-patch  Print the embedded patch without running the installer
   --print-mesa-source  Print pinned graphics source versions and SHA-256 values
@@ -64,6 +64,8 @@ Turnip builds inside Linux, needs several GB of free space and can take a while.
 The source version and SHA-256 are pinned; no Android or distribution drivers are replaced.
 Failed builds retain the previous profile and can be resumed. New launches use
 the selected profile; already running programs are not restarted.
+On resume, keep reuses the installed private Mesa build. NixOS manages the
+profile and its dependencies as part of the selected system generation.
 Void: set FORCE_IPV4=1 before this command if the network has no working IPv6.
 
 No Termux or Android root is required. Use trusted images: Shroot is not a
@@ -1021,6 +1023,172 @@ Explicit worker counts and normal parallel scheduling are retained after startup
 
     return &ws->base;
  }
+
+--- a/src/vulkan/wsi/wsi_common_wayland.c
++++ b/src/vulkan/wsi/wsi_common_wayland.c
+@@ -107,6 +107,7 @@
+    struct wl_event_queue *queue;
+    struct wl_fixes *wl_fixes;
+
++   uint32_t shm_name;
+    struct wl_shm *wl_shm;
+    struct zwp_linux_dmabuf_v1 *wl_dmabuf;
+    struct zwp_linux_dmabuf_feedback_v1 *wl_dmabuf_feedback;
+@@ -260,7 +261,7 @@
+ static bool
+ wsi_wl_use_explicit_sync(struct wsi_wl_display *display, struct wsi_device *device)
+ {
+-   return wsi_device_supports_explicit_sync(device) &&
++   return display->wl_dmabuf && wsi_device_supports_explicit_sync(device) &&
+           display->wl_syncobj != NULL;
+ }
+
+@@ -1503,12 +1504,9 @@
+ {
+    struct wsi_wl_display *display = data;
+
+-   if (display->sw) {
+-      if (strcmp(interface, wl_shm_interface.name) == 0) {
+-         display->wl_shm = wl_registry_bind(registry, name, &wl_shm_interface, 1);
+-         wl_shm_add_listener(display->wl_shm, &shm_listener, display);
+-      }
+-   } else {
++   if (strcmp(interface, wl_shm_interface.name) == 0) {
++      display->shm_name = name;
++   } else if (!display->sw && !display->wl_shm) {
+       if (strcmp(interface, zwp_linux_dmabuf_v1_interface.name) == 0 && version >= 3) {
+          display->wl_dmabuf =
+             wl_registry_bind(registry, name, &zwp_linux_dmabuf_v1_interface,
+@@ -1564,9 +1562,11 @@
+ registry_handle_global_remove(void *data, struct wl_registry *registry,
+                               uint32_t name)
+ {
+-#ifdef WL_FIXES_ACK_GLOBAL_REMOVE
+    struct wsi_wl_display *display = data;
++   if (display->shm_name == name)
++      display->shm_name = 0;
+
++#ifdef WL_FIXES_ACK_GLOBAL_REMOVE
+    if (display->wl_fixes && wl_fixes_get_version(display->wl_fixes) >= WL_FIXES_ACK_GLOBAL_REMOVE_SINCE_VERSION) {
+       wl_fixes_ack_global_remove(display->wl_fixes, registry, name);
+    }
+@@ -1661,6 +1661,14 @@
+
+    /* Round-trip to get wl_shm and zwp_linux_dmabuf_v1 globals */
+    wl_display_roundtrip_queue(display->wl_display, display->queue);
++   /* Select one format source regardless of global order. The existing
++    * formats round-trip also delivers the deferred wl_shm events. */
++   if (!display->wl_dmabuf && display->shm_name) {
++      display->wl_shm = wl_registry_bind(registry, display->shm_name,
++                                         &wl_shm_interface, 1);
++      if (display->wl_shm)
++         wl_shm_add_listener(display->wl_shm, &shm_listener, display);
++   }
+    if (!display->wl_dmabuf && !display->wl_shm) {
+       result = VK_ERROR_SURFACE_LOST_KHR;
+       goto fail_registry;
+@@ -3378,6 +3386,15 @@
+    struct wsi_wl_surface *wsi_wl_surface = chain->wsi_wl_surface;
+    bool mode_fifo = chain->base.present_mode == VK_PRESENT_MODE_FIFO_KHR;
+
++   /* wl_shm carries no GPU fence. Software devices already wait in common WSI. */
++   if (chain->buffer_type != WSI_WL_BUFFER_NATIVE && !wsi_chain->wsi->sw) {
++      VkResult result = wsi_chain->wsi->WaitForFences(wsi_chain->device, 1,
++                                                      &wsi_chain->fences[image_index],
++                                                      true, UINT64_MAX);
++      if (result != VK_SUCCESS)
++         return result;
++   }
++
+    if (chain->buffer_type == WSI_WL_BUFFER_SHM_MEMCPY) {
+       struct wsi_wl_image *image = &chain->images[image_index];
+       memcpy(image->shm_ptr, image->base.cpu_map,
+@@ -3641,20 +3658,25 @@
+          wsi_wl_alloc_image_shm(&image->base, image->base.row_pitches[0] *
+                                               chain->extent.height);
+       }
+-      assert(image->shm_ptr != NULL);
++      if (!image->shm_ptr)
++         goto fail_image;
+
+       /* Share it in a wl_buffer */
+       struct wl_shm_pool *pool = wl_shm_create_pool(display->wl_shm,
+                                                     image->shm_fd,
+                                                     image->shm_size);
++      if (!pool)
++         goto fail_image;
+       wl_proxy_set_queue((struct wl_proxy *)pool, display->queue);
+       struct wl_buffer *buffer =
+          wl_shm_pool_create_buffer(pool, 0, chain->extent.width,
+                                    chain->extent.height,
+                                    image->base.row_pitches[0],
+                                    chain->shm_format);
+-      loader_wayland_wrap_buffer(&image->wayland_buffer, buffer);
+       wl_shm_pool_destroy(pool);
++      if (!buffer)
++         goto fail_image;
++      loader_wayland_wrap_buffer(&image->wayland_buffer, buffer);
+       break;
+    }
+
+@@ -3694,6 +3716,8 @@
+                                                  chain->drm_format,
+                                                  0);
+       zwp_linux_buffer_params_v1_destroy(params);
++      if (!buffer)
++         goto fail_image;
+       loader_wayland_wrap_buffer(&image->wayland_buffer, buffer);
+
+       if (chain->base.image_info.explicit_sync) {
+@@ -3713,9 +3737,6 @@
+       UNREACHABLE("Invalid buffer type");
+    }
+
+-   if (!image->wayland_buffer.buffer)
+-      goto fail_image;
+-
+    /* No need to listen for release if we are explicit sync. */
+    if (!chain->base.image_info.explicit_sync)
+       wl_buffer_add_listener(image->wayland_buffer.buffer, &buffer_listener, image);
+@@ -3723,11 +3744,9 @@
+    return VK_SUCCESS;
+
+ fail_image:
+-   for (uint32_t i = 0; i < WSI_ES_COUNT; i++) {
+-      if (image->wl_syncobj_timeline[i])
+-         wp_linux_drm_syncobj_timeline_v1_destroy(image->wl_syncobj_timeline[i]);
+-   }
+-   wsi_destroy_image(&chain->base, &image->base);
++   /* The caller frees published buffers, timelines and any SHM allocation. */
++   if (!image->wayland_buffer.buffer)
++      wsi_destroy_image(&chain->base, &image->base);
+
+    return VK_ERROR_OUT_OF_HOST_MEMORY;
+ }
+@@ -3743,10 +3762,10 @@
+       if (chain->images[i].wayland_buffer.buffer) {
+          loader_wayland_buffer_destroy(&chain->images[i].wayland_buffer);
+          wsi_destroy_image(&chain->base, &chain->images[i].base);
+-         if (chain->images[i].shm_size) {
+-            close(chain->images[i].shm_fd);
+-            munmap(chain->images[i].shm_ptr, chain->images[i].shm_size);
+-         }
++      }
++      if (chain->images[i].shm_size) {
++         close(chain->images[i].shm_fd);
++         munmap(chain->images[i].shm_ptr, chain->images[i].shm_size);
+       }
+    }
+ }
+@@ -3943,7 +3962,7 @@
+    struct wsi_drm_image_params drm_image_params;
+    uint32_t num_drm_modifiers = 0;
+    const uint64_t *drm_modifiers = NULL;
+-   if (wsi_device->sw) {
++   if (wsi_wl_surface->display->wl_shm) {
+       cpu_image_params = (struct wsi_cpu_image_params) {
+          .base.image_type = WSI_IMAGE_TYPE_CPU,
+       };
 
 --- a/src/vulkan/wsi/wsi_common_x11.c
 +++ b/src/vulkan/wsi/wsi_common_x11.c
@@ -5412,6 +5580,7 @@ CONFIG = Path('/etc/magicdesk/mesa-prefix')
 BUILD_CONFIG = Path('/etc/magicdesk/mesa-build.json')
 PROBE = Path('/usr/local/libexec/magicdesk-mesa-probe')
 EXTENSION = 'org.freedesktop.Platform.GL.host'
+SDK_REF = re.compile(r'[A-Za-z0-9_][A-Za-z0-9_.-]*/aarch64/[A-Za-z0-9_][A-Za-z0-9_.-]*')
 FORMAT = '6'
 
 
@@ -5442,7 +5611,9 @@ def public_directory(path):
         path.chmod(0o755)
 
 
-def prepare_environment(base):
+def prepare_environment(base, destination, groups):
+    if not any(owned(destination / branch) for branch in groups):
+        return
     # Host absolute driver paths are not valid inside a runtime. Use Flatpak's
     # normal loader discovery, without overriding explicit per-app settings.
     path = base / 'overrides/global'
@@ -5455,7 +5626,8 @@ def prepare_environment(base):
     unset = [key for key in unset if key]
     changed = False
     for key in ('VK_DRIVER_FILES', 'VK_ICD_FILENAMES',
-                '__EGL_VENDOR_LIBRARY_FILENAMES', 'LIBGL_DRIVERS_PATH', 'GBM_BACKENDS_PATH'):
+                '__EGL_VENDOR_LIBRARY_FILENAMES', '__GLX_VENDOR_LIBRARY_NAME',
+                'LIBGL_DRIVERS_PATH', 'GBM_BACKENDS_PATH'):
         if key not in unset and not data.has_option('Environment', key):
             unset.append(key)
             changed = True
@@ -5564,6 +5736,53 @@ def verify_runtime(metadata, bundle):
         raise ValueError('Runtime loader did not execute the Mesa ABI probe:\n' + result.stdout)
 
 
+def sdk_identity(config, deployment):
+    inputs = {key: value for key, value in config.items() if key != 'jobs'}
+    return hashlib.sha256(json.dumps([inputs, str(deployment)], sort_keys=True).encode()).hexdigest()
+
+
+def sdk_targets(base, runtimes):
+    # Read the installation directly: a Flatpak transaction may be running
+    # this publisher as a trigger. Never start another transaction to look up a build.
+    for metadata, _ in runtimes:
+        data = configparser.ConfigParser(interpolation=None, strict=False)
+        data.read(metadata)
+        ref = data.get('Runtime', 'sdk', fallback='')
+        if not SDK_REF.fullmatch(ref):
+            continue
+        deployment = base / 'runtime' / ref / 'active'
+        if (deployment / 'metadata').is_file():
+            yield metadata, deployment.resolve()
+
+
+def sdk_outputs(cache, config, targets):
+    # Only the deployment name is needed to reconstruct the build key. It
+    # need not still exist, and is never used as a path to load libraries.
+    current = [cache / ('sdk-' + key) for key in targets]
+    for work in [*current, *sorted(set(cache.glob('sdk-*')).difference(current))]:
+        output = work / 'prefix'
+        if work.is_symlink() or output.is_symlink() or not (output / '.complete').is_file():
+            continue
+        key = work.name[4:]
+        if (output / '.complete').read_bytes().strip() != os.fsencode(key):
+            continue
+        provenance = work / 'sdk.json'
+        if key in targets:
+            # A deployment still present can establish missing provenance.
+            if not provenance.exists():
+                write_json(provenance, str(targets[key][1]))
+        elif provenance.is_file():
+            try:
+                deployment = json.loads(provenance.read_text())
+            except ValueError:
+                continue
+            if not isinstance(deployment, str) or sdk_identity(config, deployment) != key:
+                continue
+        else:
+            continue
+        yield output, key
+
+
 def sdk_build(base, prefix, metadata, cache):
     if not BUILD_CONFIG.is_file():
         raise ValueError('This Mesa installation has no retained SDK build sources; '
@@ -5578,7 +5797,7 @@ def sdk_build(base, prefix, metadata, cache):
     data.read(metadata)
     runtime = data.get('Runtime', 'runtime')
     sdk = data.get('Runtime', 'sdk')
-    if not re.fullmatch(r'[A-Za-z0-9_.-]+/aarch64/[A-Za-z0-9_.-]+', sdk):
+    if not SDK_REF.fullmatch(sdk):
         raise ValueError('Invalid Flatpak SDK reference: ' + sdk)
     user_base = Path(os.environ.get('XDG_DATA_HOME', str(Path.home() / '.local/share'))) / 'flatpak'
     if base == user_base.resolve():
@@ -5604,15 +5823,19 @@ def sdk_build(base, prefix, metadata, cache):
     sdk_path = Path(location.stdout.strip()).resolve()
     if not (sdk_path / 'metadata').is_file():
         raise ValueError('Missing SDK deployment: ' + str(sdk_path))
-    build_config = {key: value for key, value in config.items() if key != 'jobs'}
-    identity = hashlib.sha256(json.dumps([build_config, str(sdk_path)], sort_keys=True).encode()).hexdigest()
+    identity = sdk_identity(config, sdk_path)
     work = cache / ('sdk-' + identity)
     work.mkdir(exist_ok=True)
+    if work.is_symlink():
+        raise ValueError('Invalid SDK build directory: ' + str(work))
     output = work / 'prefix'
+    if output.is_symlink():
+        raise ValueError('Invalid SDK build prefix: ' + str(output))
     if (output / '.complete').is_file():
         if (output / '.complete').read_text().strip() != identity:
             raise ValueError('Mesa SDK build identity mismatch')
         return output
+    write_json(work / 'sdk.json', str(sdk_path))
     app = work / 'app'
     if not (app / 'metadata').is_file():
         name, arch, branch = sdk.split('/')
@@ -5677,13 +5900,13 @@ def retire(link, bundles):
         os.replace(link, unused)
 
 
-def write_receipt(directory, receipt):
-    fd, name = tempfile.mkstemp(prefix='.receipt-', dir=directory)
+def write_json(path, value):
+    fd, name = tempfile.mkstemp(prefix='.receipt-', dir=path.parent)
     try:
         with os.fdopen(fd, 'w') as stream:
-            stream.write(json.dumps(receipt) + '\n')
+            stream.write(json.dumps(value) + '\n')
             os.fchmod(stream.fileno(), 0o644)
-        os.replace(name, directory / '.magicdesk-gl')
+        os.replace(name, path)
     finally:
         Path(name).unlink(missing_ok=True)
 
@@ -5696,16 +5919,107 @@ def extension_directory(base):
     return destination
 
 
-def prepare(base, prefix, build_sdk=False):
+def verify_group(runtimes, directory):
+    for metadata, _ in runtimes:
+        verify_runtime(metadata, directory)
+
+
+def select_build(base, prefix, identity, runtimes, cache, build_sdk, rejected):
+    def admits(path, key):
+        if key in rejected:
+            return False
+        try:
+            verify_group(runtimes, path)
+        except MesaABIError as error:
+            rejected[key] = str(error)
+            return False
+        return True
+
+    if admits(prefix, identity):
+        return prefix, identity
+    targets = {}
+    if BUILD_CONFIG.is_file():
+        config = json.loads(BUILD_CONFIG.read_text())
+        if config['identity'] == identity:
+            targets = {sdk_identity(config, path): (metadata, path)
+                       for metadata, path in sdk_targets(base, runtimes)}
+            for output, key in sdk_outputs(cache, config, targets):
+                if admits(output, key):
+                    return output, key
+
+    # Only creation needs the SDK, sources and an explicit opt-in. Neither
+    # loader failures nor sandbox errors are reasons to compile a driver.
+    if targets and targets.keys() <= rejected.keys():
+        raise MesaABIError('\n'.join(rejected.values()))
+    if build_sdk:
+        metadata = next((target[0] for key, target in targets.items() if key not in rejected),
+                        runtimes[0][0])
+        built = sdk_build(base, prefix, metadata, cache)
+        key = build_identity(built)
+        if admits(built, key):
+            return built, key
+        raise MesaABIError(rejected[key])
+    raise MesaABIError('\n'.join(rejected.values()) + '\nNo Mesa compilation was started. '
+                       'To explicitly build a separate Flatpak driver, run: '
+                       'magicdesk-flatpak-gl --build-sdk ' + shlex.quote(str(base)))
+
+
+def prepare_branch(base, prefix, identity, runtimes, bundles, link, build_sdk):
+    layouts = {layout for _, layout in runtimes}
+    if len(layouts) != 1:
+        raise ValueError('Conflicting GL paths for runtime branch ' + link.name)
+    layout = next(iter(layouts))
+    receipt = [FORMAT, str(prefix), identity, layout, [str(path) for path, _ in runtimes]]
+    stamp = link / '.magicdesk-gl'
+    previous = json.loads(stamp.read_text()) if owned(link) else None
+    if previous == receipt:
+        return
+    rejected = {}
+    if isinstance(previous, list) and previous[:4] == receipt[:4]:
+        try:
+            verify_group(runtimes, link)
+        except MesaABIError as error:
+            origin = link / '.magicdesk-build'
+            key = json.loads(origin.read_text())['identity'] if origin.is_file() else identity
+            rejected[key] = str(error)
+        else:
+            write_json(stamp, receipt)
+            return
+
+    # The probe sees the same lib tree at /mdgl for every build. Only the
+    # selected one needs a copy and manifests relocated to the GL.host path.
+    selected, key = select_build(base, prefix, identity, runtimes, bundles, build_sdk, rejected)
+    temporary = Path(tempfile.mkdtemp(prefix='.prepare-', dir=bundles))
+    try:
+        stage_bundle(selected, temporary, layout)
+        if selected != prefix:
+            write_json(temporary / '.magicdesk-build', {'prefix': str(selected), 'identity': key})
+        write_json(temporary / '.magicdesk-gl', receipt)
+        temporary.chmod(0o755)
+        extension_directory(base)
+        exchanged = publish(temporary, link)
+    except (OSError, ValueError, KeyError):
+        shutil.rmtree(temporary)
+        raise
+    # After the atomic exchange, temporary belongs to live sandboxes.
+    # A failure to rename it must not undo the new publication.
+    return selected, temporary if exchanged else None
+
+
+def prepare(base, prefix, build_sdk=False, environment_only=False):
     base = base.resolve()
     if not (base / 'runtime').is_dir():
         return
     bundles = base / '.magicdesk-gl'
+    if environment_only and not bundles.is_dir():
+        return
     bundles.mkdir(exist_ok=True)
     with (bundles / 'lock').open('a') as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         destination = base / 'extension' / EXTENSION / 'aarch64'
         groups = runtime_groups(base) if prefix else {}
+        if environment_only:
+            return prepare_environment(base, destination, groups)
         failed = []
         if prefix:
             identity = build_identity(prefix)
@@ -5714,67 +6028,26 @@ def prepare(base, prefix, build_sdk=False):
             if os.path.lexists(link) and not owned(link):
                 failed.append('Not replacing an independently installed GL.host: ' + str(link))
                 continue
-            layouts = {layout for _, layout in runtimes}
-            if len(layouts) != 1:
-                failed.append('Conflicting GL paths for runtime branch ' + branch)
-                retire(link, bundles)
-                continue
-            layout = next(iter(layouts))
-            receipt = [FORMAT, str(prefix), identity, layout,
-                       [str(path) for path, _ in runtimes]]
-            temporary = None
             try:
-                previous = json.loads((link / '.magicdesk-gl').read_text()) if owned(link) else None
-                if previous == receipt:
-                    continue
-                if isinstance(previous, list) and previous[:4] == receipt[:4]:
-                    try:
-                        for metadata, _ in runtimes:
-                            verify_runtime(metadata, link)
-                    except MesaABIError:
-                        pass
-                    else:
-                        write_receipt(link, receipt)
-                        continue
-                temporary = Path(tempfile.mkdtemp(prefix='.prepare-', dir=bundles))
-                stage_bundle(prefix, temporary, layout)
-                try:
-                    for metadata, _ in runtimes:
-                        verify_runtime(metadata, temporary)
-                except MesaABIError as error:
-                    if not build_sdk:
-                        raise MesaABIError(str(error) + '\nNo Mesa compilation was started. '
-                                           'To explicitly build a separate Flatpak driver, run: '
-                                           'magicdesk-flatpak-gl --build-sdk ' + shlex.quote(str(base))) from error
-                    built = sdk_build(base, prefix, runtimes[0][0], bundles)
-                    shutil.rmtree(temporary)
-                    temporary = Path(tempfile.mkdtemp(prefix='.prepare-', dir=bundles))
-                    stage_bundle(built, temporary, layout)
-                    for metadata, _ in runtimes:
-                        verify_runtime(metadata, temporary)
-                    (temporary / '.magicdesk-build').write_text(json.dumps({
-                        'prefix': str(built), 'identity': (built / '.complete').read_text().strip()}) + '\n')
-                write_receipt(temporary, receipt)
-                temporary.chmod(0o755)
-                extension_directory(base)
-                if publish(temporary, link):
-                    previous_bundle, temporary = temporary, None
-                    os.rename(previous_bundle, previous_bundle.with_name(
-                        'retired-' + previous_bundle.name.removeprefix('.prepare-')))
-                temporary = None
-                print('Flatpak Mesa ready: ' + branch)
+                published = prepare_branch(base, prefix, identity, runtimes, bundles, link, build_sdk)
             except (OSError, ValueError, KeyError, configparser.Error, subprocess.SubprocessError) as error:
                 # An old build is not silently reused after ABI admission failed.
                 retire(link, bundles)
                 failed.append(str(error))
-            finally:
-                if temporary:
-                    shutil.rmtree(temporary)
+            else:
+                if not published:
+                    continue
+                selected, old = published
+                if old:
+                    try:
+                        os.rename(old, old.with_name('retired-' + old.name.removeprefix('.prepare-')))
+                    except OSError as error:
+                        failed.append('Cannot retire previous Flatpak Mesa: ' + str(error))
+                print('Flatpak Mesa ready: ' + branch + (' (SDK)' if selected != prefix else ''))
         for link in destination.glob('*'):
             if link.name not in groups and owned(link):
                 retire(link, bundles)
-        if any(owned(destination / branch) for branch in groups):
-            prepare_environment(base)
+        prepare_environment(base, destination, groups)
         # Old immutable bundles can still be mounted by running applications.
         # Keep them; never mutate a library beneath an existing sandbox.
         if failed:
@@ -5783,8 +6056,11 @@ def prepare(base, prefix, build_sdk=False):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--build-sdk', action='store_true',
-                        help='allow a separate Mesa build if the host driver fails runtime ABI admission')
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument('--build-sdk', action='store_true',
+                      help='allow a separate Mesa build if the host driver fails runtime ABI admission')
+    mode.add_argument('--environment-only', action='store_true',
+                      help='refresh host overrides without modifying installed extensions')
     parser.add_argument('installations', type=Path, nargs='*', help='Flatpak installation directories')
     args = parser.parse_args()
     prefix = Path(CONFIG.read_text().strip()) if CONFIG.is_file() else None
@@ -5797,7 +6073,7 @@ def main():
         if os.geteuid() == 0:
             bases.append(Path('/var/lib/flatpak'))
     for base in bases:
-        prepare(base, prefix, build_sdk=args.build_sdk)
+        prepare(base, prefix, build_sdk=args.build_sdk, environment_only=args.environment_only)
 
 
 if __name__ == '__main__':
@@ -5807,6 +6083,19 @@ if __name__ == '__main__':
         print('Flatpak Mesa not activated: ' + str(error), file=sys.stderr)
         sys.exit(1)
 FLATPAK_GL_PY
+}
+
+# Consumers supply the library search path and the prefix visible in their
+# own filesystem. Use a distinct GLVND name: DT_RPATH can precede LD_LIBRARY_PATH.
+turnip_environment() {
+    cat <<'TURNIP_ENV'
+export LIBGL_DRIVERS_PATH="$_md_gpu/lib/dri" GBM_BACKENDS_PATH="$_md_gpu/lib/gbm"
+export __EGL_VENDOR_LIBRARY_FILENAMES="$_md_gpu/share/glvnd/egl_vendor.d/50_mesa.json"
+export __GLX_VENDOR_LIBRARY_NAME=${__GLX_VENDOR_LIBRARY_NAME-shrootkit}
+export VK_DRIVER_FILES="$_md_gpu/share/vulkan/icd.d/freedreno_icd.aarch64.json"
+export MESA_LOADER_DRIVER_OVERRIDE=zink GALLIUM_DRIVER=zink LIBGL_KOPPER_DRI2=true
+unset LIBGL_ALWAYS_SOFTWARE _md_gpu
+TURNIP_ENV
 }
 
 snap_gpu_helper() {
@@ -5859,14 +6148,12 @@ class GPUContent:
 
 PROVIDERS = {gpu.provider: gpu for gpu in (GPUContent('2404', 'core24'), GPUContent('2604', 'core26'))}
 FORMAT = '3'
-MANGLER = '''md_gpu=$COMPONENT_PATH
-export LD_LIBRARY_PATH="$md_gpu/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
-export LIBGL_DRIVERS_PATH="$md_gpu/lib/dri" GBM_BACKENDS_PATH="$md_gpu/lib/gbm"
-export __EGL_VENDOR_LIBRARY_FILENAMES="$md_gpu/share/glvnd/egl_vendor.d/50_mesa.json"
-export VK_DRIVER_FILES="$md_gpu/share/vulkan/icd.d/freedreno_icd.aarch64.json"
+MANGLER = '''_md_gpu=$COMPONENT_PATH
+export LD_LIBRARY_PATH="$_md_gpu/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+SNAP_GPU_PY
+    turnip_environment
+    cat <<'SNAP_GPU_PY'
 export VK_ICD_FILENAMES="$VK_DRIVER_FILES"
-export MESA_LOADER_DRIVER_OVERRIDE=zink GALLIUM_DRIVER=zink LIBGL_KOPPER_DRI2=true
-unset LIBGL_ALWAYS_SOFTWARE md_gpu
 '''
 
 
@@ -5947,6 +6234,11 @@ def wait_for_component(gpu, provider, identity):
 
 def stage_bundle(gpu, prefix, root, identity):
     shutil.copytree(prefix / 'lib', root / 'lib', symlinks=True)
+    alias = root / 'lib/libGLX_shrootkit.so.0'
+    if not os.path.lexists(alias):
+        alias.symlink_to('libGLX_mesa.so.0')
+    if not alias.is_file() or not alias.is_symlink() or os.readlink(alias) != 'libGLX_mesa.so.0':
+        raise ValueError('Invalid Mesa GLX provider: ' + str(alias))
     shutil.rmtree(root / 'lib/pkgconfig', ignore_errors=True)
     for path in (root / 'lib').rglob('*'):
         if path.is_symlink() and not path.resolve().is_relative_to((root / 'lib').resolve()):
@@ -6013,15 +6305,22 @@ def verify_runtime(gpu, root, base, provider):
         raise ValueError('Runtime loader did not execute the Mesa ABI probe:\n' + result.stdout)
 
 
-def prepare(gpu, prefix, base, provider, jobs):
+def prepare(gpu, prefix, base, provider, jobs, installed=None):
     marker = (prefix / '.complete').read_text().strip()
     if not marker:
         raise ValueError('Incomplete Mesa build')
     identity = hashlib.sha256((FORMAT + '\n' + str(prefix) + '\n' + marker + '\n' +
                                gpu.script + str(base) + '\n' + str(provider)).encode()).hexdigest()
+    if installed == identity:
+        return None, identity
     CACHE.mkdir(parents=True, exist_ok=True)
     image = CACHE / (gpu.bundle + '-' + identity + '.snap')
     if not image.is_file():
+        for name in ('bwrap', 'mksquashfs'):
+            if not shutil.which(name):
+                raise ValueError('Required command is not installed: ' + name)
+        if not PROBE.is_file():
+            raise ValueError('Reapply the graphics recipe to install the Mesa ABI probe')
         with tempfile.TemporaryDirectory(prefix='.prepare-', dir=CACHE) as temporary:
             root = Path(temporary) / 'root'
             root.mkdir()
@@ -6048,14 +6347,18 @@ def prepare_provider(gpu, prefix, jobs, build_only):
     wrapper = (provider / 'bin' / gpu.wrapper).read_text()
     if gpu.mangler not in wrapper:
         raise ValueError(gpu.provider + ' does not support the ' + gpu.plug + ' content contract')
-    image, identity = prepare(gpu, prefix, base, provider, jobs)
-    print('Snap GPU bundle: ' + str(image), flush=True)
-    if build_only:
-        return
-    marker = SNAPS / gpu.bundle / 'current' / gpu.sentinel
-    if marker.parent.exists() and not marker.is_file():
-        raise ValueError('Not replacing an independently installed ' + gpu.bundle)
-    if not marker.is_file() or marker.read_text().strip() != identity:
+    installed = None
+    if not build_only:
+        marker = SNAPS / gpu.bundle / 'current' / gpu.sentinel
+        if marker.is_file():
+            installed = marker.read_text().strip()
+        elif marker.parent.exists():
+            raise ValueError('Not replacing an independently installed ' + gpu.bundle)
+    image, identity = prepare(gpu, prefix, base, provider, jobs, installed)
+    if image:
+        print('Snap GPU bundle: ' + str(image), flush=True)
+        if build_only:
+            return
         # Locally built content is unsigned; this does not disable confinement.
         run(['snap', 'install', '--dangerous', str(image)])
     run(['snap', 'connect', gpu.provider + ':' + gpu.plug, gpu.bundle + ':' + gpu.plug])
@@ -6075,11 +6378,8 @@ def main():
     if args.jobs < 1:
         raise ValueError('--jobs must be positive')
     prefix = (args.prefix or Path(CONFIG.read_text().strip())).resolve(strict=True)
-    for name in ('bwrap', 'mksquashfs', 'snap'):
-        if not shutil.which(name):
-            raise ValueError('Required command is not installed: ' + name)
-    if not PROBE.is_file():
-        raise ValueError('Reapply the graphics recipe to install the Mesa ABI probe')
+    if not args.build_only and not shutil.which('snap'):
+        raise ValueError('Required command is not installed: snap')
     CACHE.mkdir(parents=True, exist_ok=True)
     with (CACHE / 'lock').open('a') as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -6120,6 +6420,7 @@ if [ -n "$_md_owned" ]; then
     if [ -n "$_md_kept" ]; then export LD_LIBRARY_PATH=$_md_kept; else unset LD_LIBRARY_PATH; fi
 fi
 if [ -n "${MAGICDESK_MESA_PREFIX:-}" ]; then
+    if [ "${__GLX_VENDOR_LIBRARY_NAME:-}" = shrootkit ]; then unset __GLX_VENDOR_LIBRARY_NAME; fi
     _md_paths=${PRESSURE_VESSEL_FILESYSTEMS_RO:-}
     _md_kept=
     while [ -n "$_md_paths" ]; do
@@ -6156,8 +6457,23 @@ working_turnip() (
 TURNIP_ADMISSION
 }
 
-# One payload is both fingerprinted and executed; the lab exports the same patch.
-graphics_setup() {
+graphics_consumers() {
+    cat <<'GPU_CLIENTS'
+publish_config /usr/local/bin/magicdesk-flatpak-gl 755 - cat <<'FLATPAK_GL_HELPER'
+GPU_CLIENTS
+    flatpak_gl_helper
+    cat <<'GPU_CLIENTS'
+FLATPAK_GL_HELPER
+publish_config /usr/local/bin/magicdesk-snap-gpu 755 - cat <<'SNAP_GPU_HELPER'
+GPU_CLIENTS
+    snap_gpu_helper
+    cat <<'GPU_CLIENTS'
+SNAP_GPU_HELPER
+GPU_CLIENTS
+}
+
+# Hash compiler inputs, not the login profile or consumers of a completed Mesa.
+graphics_build() {
     distribution_support
     build_support
     mesa_cache_support
@@ -6181,18 +6497,6 @@ trap 'exit 130' INT
 trap 'exit 143' TERM
 
 mkdir -p /usr/local/libexec /usr/local/bin /etc/magicdesk
-cat > /usr/local/bin/magicdesk-flatpak-gl <<'FLATPAK_GL_HELPER'
-GPU_HEAD
-    flatpak_gl_helper
-    cat <<'GPU_HEAD'
-FLATPAK_GL_HELPER
-chmod 755 /usr/local/bin/magicdesk-flatpak-gl
-cat > /usr/local/bin/magicdesk-snap-gpu <<'SNAP_GPU_HELPER'
-GPU_HEAD
-    snap_gpu_helper
-    cat <<'GPU_HEAD'
-SNAP_GPU_HELPER
-chmod 755 /usr/local/bin/magicdesk-snap-gpu
 cat > /etc/magicdesk/mesa-options <<'MESA_BUILD_OPTIONS'
 GPU_HEAD
     mesa_options
@@ -6440,7 +6744,11 @@ PROBE
     cc -O2 -shared -fPIC -nostdlib "$work/flatpak-gl-probe.c" -o "$work/flatpak-gl-probe"
     install -m 755 "$work/flatpak-gl-probe" /usr/local/libexec/magicdesk-mesa-probe
 fi
+GPU_BODY
+}
 
+graphics_profile() {
+    cat <<'GPU_BODY'
 reset_profile() {
 cat <<'PROFILE'
 GPU_BODY
@@ -6448,21 +6756,21 @@ GPU_BODY
     cat <<'GPU_BODY'
 PROFILE
 }
-GPU_BODY
-    turnip_admission
-    cat <<'GPU_BODY'
-candidate=$(mktemp "$profile.XXXXXXXX")
-reset_profile > "$candidate"
-if [ "$gpu" = turnip ]; then
-    printf 'export MAGICDESK_MESA_PREFIX=%s\n' "$prefix" >> "$candidate"
-    cat >> "$candidate" <<'PROFILE'
+turnip_profile() {
+    # Publish only an additional name. Do not replace an existing provider,
+    # or change the libraries used by applications in a previous session.
+    glx=$prefix/lib/libGLX_shrootkit.so.0
+    [ -f "$prefix/lib/libGLX_mesa.so.0" ] || { echo 'Missing private Mesa GLX provider.' >&2; exit 1; }
+    if [ ! -L "$glx" ]; then ln -sT libGLX_mesa.so.0 "$glx" || exit 1; fi
+    [ "$(readlink "$glx")" = libGLX_mesa.so.0 ] || { echo "Conflicting GLX provider: $glx" >&2; exit 1; }
+    reset_profile || exit 1
+    printf 'export MAGICDESK_MESA_PREFIX=%s\n' "$prefix" || exit 1
+    cat <<'PROFILE'
 export LD_LIBRARY_PATH="$MAGICDESK_MESA_PREFIX/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
-export LIBGL_DRIVERS_PATH="$MAGICDESK_MESA_PREFIX/lib/dri"
-export GBM_BACKENDS_PATH="$MAGICDESK_MESA_PREFIX/lib/gbm"
-export __EGL_VENDOR_LIBRARY_FILENAMES="$MAGICDESK_MESA_PREFIX/share/glvnd/egl_vendor.d/50_mesa.json"
-export VK_DRIVER_FILES="$MAGICDESK_MESA_PREFIX/share/vulkan/icd.d/freedreno_icd.aarch64.json"
-# Zink can also present through the frontend when Kopper/DRI3 is unavailable.
-export MESA_LOADER_DRIVER_OVERRIDE=zink GALLIUM_DRIVER=zink LIBGL_KOPPER_DRI2=true
+_md_gpu=$MAGICDESK_MESA_PREFIX
+GPU_BODY
+    turnip_environment
+    cat <<'GPU_BODY'
 # Thunk defaults are loaded before FEX's per-game overrides; never replace those.
 if [ -r /opt/magicdesk/fex-thunks.json ]; then
     if [ "${FEX_THUNKCONFIG+x}" != x ]; then
@@ -6472,16 +6780,61 @@ if [ -r /opt/magicdesk/fex-thunks.json ]; then
     export PRESSURE_VESSEL_FILESYSTEMS_RO="$MAGICDESK_MESA_PREFIX:/opt/magicdesk/fex-thunks.json${PRESSURE_VESSEL_FILESYSTEMS_RO:+:$PRESSURE_VESSEL_FILESYSTEMS_RO}"
 fi
 PROFILE
+}
+refresh_flatpak() {
+    # An unchanged GL.host bundle may still need updated environment overrides.
+    if command -v python3 >/dev/null 2>&1; then
+        /usr/local/bin/magicdesk-flatpak-gl "$@" || echo 'Flatpak GPU preparation failed; see the diagnostic above.' >&2
+    fi
+}
+GPU_BODY
+}
+
+# The caller holds the installer lock. Only a published FHS profile may be
+# refreshed; a retained prefix is data, never shell code or a new build request.
+graphics_refresh() {
+    cat <<'REFRESH'
+if [ -f /etc/magicdesk/mesa-prefix ]; then
+    prefix=$(cat /etc/magicdesk/mesa-prefix)
+    case "$prefix" in
+        /opt/magicdesk/mesa/*) ;;
+        *) echo "Not a managed Mesa profile: $prefix" >&2; exit 1 ;;
+    esac
+    case ${prefix#/opt/magicdesk/mesa/} in
+        ''|.*|*[!a-zA-Z0-9._-]*) echo 'Invalid Mesa build name.' >&2; exit 1 ;;
+    esac
+    [ -s "$prefix/.complete" ] && [ ! -L "$prefix" ] && [ ! -L "$prefix/lib" ] ||
+        { echo 'Incomplete or redirected Mesa profile.' >&2; exit 1; }
+REFRESH
+    graphics_profile
+    graphics_consumers
+    cat <<'REFRESH'
+    publish_config /etc/profile.d/magicdesk-graphics.sh preserve sh turnip_profile
+    refresh_flatpak --environment-only
+fi
+REFRESH
+}
+
+graphics_setup() {
+    graphics_build
+    [ "${1:-}" != inputs ] || return 0
+    graphics_consumers
+    graphics_profile
+    turnip_admission
+    cat <<'GPU_BODY'
+candidate=$(mktemp "$profile.XXXXXXXX")
+if [ "$gpu" = turnip ]; then
+    turnip_profile > "$candidate"
     if ! working_turnip "$work/vulkan-probe.log" /bin/sh -ec '. "$1"; exec vulkaninfo --summary' sh "$candidate"; then
         [ "$automatic" = yes ] || {
             echo 'No working Turnip GPU found; the graphics profile is unchanged.' >&2; exit 1;
         }
         echo 'Turnip could not initialize this GPU; selecting software rendering.'
         gpu=software
-        reset_profile > "$candidate"
     fi
 fi
 if [ "$gpu" = software ]; then
+    reset_profile > "$candidate"
     if [ "$ID" = steamos ]; then
         # Valve's Mesa supplies Zink, not a swrast Gallium driver. Its older
         # Lavapipe package needs LLVM 17 alongside the image's newer LLVM.
@@ -6585,9 +6938,7 @@ TRIGGER
 else
     rm -f /etc/magicdesk/mesa-prefix
 fi
-if command -v python3 >/dev/null 2>&1; then
-    magicdesk-flatpak-gl || echo 'Flatpak GPU preparation failed; see the diagnostic above.' >&2
-fi
+refresh_flatpak
 printf 'Graphics profile activated for new launches: %s\n' "$gpu"
 GPU_BODY
 }
@@ -7015,16 +7366,18 @@ let
     ''} $out/magicdesk-gl.trigger
   '';
   mesa = if turnip then pkgs.callPackage ./magicdesk-mesa.nix {} else pkgs.mesa;
+  glxProvider = pkgs.linkFarm "shrootkit-glx" [
+    { name = "lib/libGLX_shrootkit.so.0"; path = "${mesa}/lib/libGLX_mesa.so.0"; }
+  ];
   graphicsProfile = pkgs.writeText "magicdesk-graphics.sh" (builtins.readFile ./magicdesk-files/graphics-profile-reset.sh + ''
-    export LIBGL_DRIVERS_PATH=${mesa}/lib/dri
-    export __EGL_VENDOR_LIBRARY_FILENAMES=${mesa}/share/glvnd/egl_vendor.d/50_mesa.json
-    export MAGICDESK_GRAPHICS_LIBRARY_PATH=${lib.makeLibraryPath [ pkgs.libglvnd pkgs.vulkan-loader mesa ]}
+    export MAGICDESK_GRAPHICS_LIBRARY_PATH=${lib.makeLibraryPath [ pkgs.libglvnd pkgs.vulkan-loader mesa ]}${lib.optionalString turnip ":${glxProvider}/lib"}
     export LD_LIBRARY_PATH=$MAGICDESK_GRAPHICS_LIBRARY_PATH''${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}
   '' + (if turnip then ''
-    unset LIBGL_ALWAYS_SOFTWARE
-    export MAGICDESK_MESA_PREFIX=${mesa} GALLIUM_DRIVER=zink MESA_LOADER_DRIVER_OVERRIDE=zink LIBGL_KOPPER_DRI2=true
-    export VK_DRIVER_FILES=${mesa}/share/vulkan/icd.d/freedreno_icd.aarch64.json
-  '' else ''
+    export MAGICDESK_MESA_PREFIX=${mesa}
+    _md_gpu=$MAGICDESK_MESA_PREFIX
+  '' + builtins.readFile ./magicdesk-files/turnip-environment.sh else ''
+    export LIBGL_DRIVERS_PATH=${mesa}/lib/dri
+    export __EGL_VENDOR_LIBRARY_FILENAMES=${mesa}/share/glvnd/egl_vendor.d/50_mesa.json
     export LIBGL_ALWAYS_SOFTWARE=1 GALLIUM_DRIVER=llvmpipe
   ''));
   kwinPatch = ./magicdesk-files + "/kwin-${pkgs.kdePackages.kwin.version}.patch";
@@ -7422,6 +7775,11 @@ NIXOS_SETUP
     graphics_profile_reset
     cat <<'NIXOS_SETUP'
 NIXOS_GRAPHICS_RESET
+cat > magicdesk-files/turnip-environment.sh <<'NIXOS_TURNIP_ENV'
+NIXOS_SETUP
+    turnip_environment
+    cat <<'NIXOS_SETUP'
+NIXOS_TURNIP_ENV
 cat > magicdesk-files/mesa-probe.c <<'NIXOS_MESA_PROBE'
 NIXOS_SETUP
     mesa_probe_source
@@ -7654,6 +8012,18 @@ ln -s /proc/self/fd/1 /dev/stdout
 ln -s /proc/self/fd/2 /dev/stderr
 umount -l /run/md-host-dev
 rmdir /run/md-host-dev
+# sysusers runs before journald can drain its datagram socket. Keep early
+# diagnostics on the console, or in this boot's private /run without a TTY.
+if [ -f /usr/lib/systemd/system/systemd-sysusers.service ] || [ -f /lib/systemd/system/systemd-sysusers.service ]; then
+    sysusers_stderr=tty
+    if [ "$console" = /dev/null ]; then sysusers_stderr=append:/run/systemd-sysusers.log; fi
+    mkdir -p /run/systemd/system/systemd-sysusers.service.d
+    cat > /run/systemd/system/systemd-sysusers.service.d/50-shrootkit-log.conf <<EOF
+[Service]
+Environment=SYSTEMD_LOG_TARGET=console
+StandardError=$sysusers_stderr
+EOF
+fi
 # Recovery images with this initrd layout keep persistent /etc in /var.
 # Expose it before PID 1 loads units and generators, not at local-fs.target.
 if [ -f /usr/lib/initcpio/hooks/etc_overlay ] && ! mountpoint -q /etc; then
@@ -8010,7 +8380,8 @@ case "$family" in
         refresh_packages
         # apk add alone leaves failed package scripts marked broken after an interrupted transaction.
         apk fix </dev/null
-        packages ca-certificates bash coreutils util-linux tzdata musl-locales musl-locales-lang lang shadow ;;
+        # Provide the nft frontend before utilities can fall back to bundled legacy xtables.
+        packages ca-certificates bash coreutils util-linux tzdata musl-locales musl-locales-lang lang shadow iptables ;;
     dnf)
         packages ca-certificates bash coreutils util-linux tzdata glibc-langpack-en shadow-utils iptables-nft
         # OCI bases can omit file capabilities even though RPM records them.
@@ -8018,8 +8389,10 @@ case "$family" in
         rpm --setcaps shadow-utils ;;
     zypper)
         refresh_packages
-        packages ca-certificates bash coreutils util-linux timezone glibc-locale glibc-i18ndata shadow iptables-backend-nft
-        rpm --setcaps shadow ;;
+        packages ca-certificates bash coreutils util-linux timezone glibc-locale glibc-i18ndata \
+            shadow shadow-pw-mgmt permctl iptables-backend-nft
+        # openSUSE defines these capabilities in its permissions profiles, not RPM file tags.
+        permctl --system --set /usr/bin/newuidmap /usr/bin/newgidmap ;;
     xbps)
         refresh_packages
         packages ca-certificates bash coreutils util-linux tzdata glibc-locales shadow iptables-nft ;;
@@ -8281,10 +8654,10 @@ if [ -n "$extras" ]; then
     packages $extras
     set +f
 fi
-# Module loading belongs to the host, including when this rootfs is exported
-# to another container runtime. Keep the units usable for a native OS boot.
+# Module loading and entropy accounting belong to the host kernel. Keep
+# the units usable for a native OS boot, including after rootfs export.
 if [ -d /usr/lib/systemd/system ] || [ -d /lib/systemd/system ]; then
-    for unit in systemd-modules-load.service modprobe@.service; do
+    for unit in systemd-modules-load.service modprobe@.service haveged.service; do
         mkdir -p "/etc/systemd/system/$unit.d"
         printf '[Unit]\nConditionVirtualization=!container\n' > "/etc/systemd/system/$unit.d/50-magicdesk-container.conf"
     done
@@ -8423,6 +8796,9 @@ if [ "$cache" = clean ]; then
     esac
 fi
 SETUP
+    if [ "${resume:-no}" = yes ] && [ "${gpu:-keep}" = keep ]; then
+        graphics_refresh
+    fi
 }
 
 recovery_reader() {
@@ -9079,6 +9455,17 @@ if [ "$#" -ge 1 ] && [ "$1" = --print-nixos-setup ]; then
 fi
 if [ "$#" = 1 ] && [ "$1" = --print-nixos-module ]; then nixos_module; exit 0; fi
 if [ "$#" = 1 ] && [ "$1" = --print-graphics-setup ]; then graphics_setup; exit 0; fi
+if [ "$#" = 2 ] && [ "$1" = --print-graphics-setup ] && [ "$2" = keep ]; then
+    config_publication
+    cat <<'REFRESH'
+set -eu
+umask 022
+exec 9>/var/lib/magicdesk/installer.lock
+flock -n 9 || { echo 'Another environment setup is running.' >&2; exit 1; }
+REFRESH
+    graphics_refresh
+    exit 0
+fi
 if [ "$#" = 1 ] && [ "$1" = --print-weston-setup ]; then weston_setup; exit 0; fi
 if [ "$#" = 1 ] && [ "$1" = --print-desktop-session ]; then desktop_session; exit 0; fi
 if [ "$#" = 1 ] && [ "$1" = --print-init-session ]; then init_session; exit 0; fi
@@ -9371,7 +9758,9 @@ setup_build() {
     build_payload=$2
     shift 2
     unset setup_phase
-    build_recipe=$("$build_payload" | sha256sum)
+    # By default all payload bytes identify a build. Generators with a
+    # separate activation step can emit just their compiler inputs.
+    build_recipe=$("$build_payload" inputs | sha256sum)
     build_recipe=${build_recipe%% *}
     set_stage build-dependencies "installing build dependencies for $build_label"
     setup_phase=dependencies
